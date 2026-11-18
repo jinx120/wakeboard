@@ -26,17 +26,20 @@ from wakeboard.web.routes import mount_web
 log = logging.getLogger(__name__)
 
 
-def mount_mcp(app: FastAPI, mcp_app) -> None:
-    """Serve the (already authenticated) MCP ASGI app at exactly /mcp (and /mcp/),
-    with no redirect. Its session manager is run by create_app's lifespan."""
-    for path in ("/mcp", "/mcp/"):
+def mount_mcp(app: FastAPI, mcp_app, base: str = "") -> None:
+    """Serve the (already authenticated) MCP ASGI app at exactly /mcp (and /mcp/), plus
+    {base}/mcp and {base}/mcp/ when a base path is set, with no redirect. Every alias
+    is the same auth-wrapped app. Its session manager is run by create_app's lifespan."""
+    base = normalize(base)
+    paths = ["/mcp", "/mcp/"] + ([f"{base}/mcp", f"{base}/mcp/"] if base else [])
+    for path in paths:
         app.router.routes.append(Route(path, endpoint=mcp_app))
     app.state.mcp = mcp_app
 
 
 def mount_extras(app: FastAPI, service: Service, auth: AuthStore) -> None:
     """Plug-in point for the MCP server (/mcp) and the web UI."""
-    mount_mcp(app, build_mcp(service, auth))
+    mount_mcp(app, build_mcp(service, auth), app.state.settings.base_path)
     mount_web(app, service, auth, keystore=app.state.keystore, runner=app.state.runner,
               settings=app.state.settings)
 
@@ -105,7 +108,7 @@ def create_app(settings: Settings | None = None, *, prober=None, poller: Poller 
     app.include_router(build_api_router(service, auth))
     # MCP (/mcp) and web UI routers plug in here.
     mount_extras(app, service, auth)
-    base = os.environ.get("WAKEBOARD_BASE_PATH")
+    base = settings.base_path or os.environ.get("WAKEBOARD_BASE_PATH")
     if base and normalize(base):
         app.add_middleware(BasePathMiddleware, prefix=base)
     return app

@@ -174,6 +174,12 @@ Behind a path-stripping proxy such as `tailscale serve|funnel --set-path /wakebo
 set `WAKEBOARD_BASE_PATH=/wakeboard`. Wakeboard then prefixes the links, redirects and
 cookie paths it emits (the proxy still strips the prefix on the way in).
 
+`WAKEBOARD_BASE_PATH` (default empty) is normalized to a leading slash and no trailing
+slash. It also makes the MCP endpoint answer at `{base}/mcp` and `{base}/mcp/` in
+addition to `/mcp`, for proxies that pass the prefix through unstripped. Bearer auth
+applies on every alias. `docker-compose.yml` sets it to `/wakeboard`; change or clear it
+if you serve Wakeboard at another path or at the root.
+
 ## MCP connection
 
 With an API token (Settings → Rotate token):

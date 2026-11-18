@@ -14,3 +14,5 @@ services:
       # Initial web UI password; applied only on first start (when none is set yet).
       WAKEBOARD_PASSWORD: ${WAKEBOARD_PASSWORD:-}
       WAKEBOARD_PORT: ${WAKEBOARD_PORT:-8080}
+      # URL prefix when served under a path (tailscale serve --set-path); empty = root.
+      WAKEBOARD_BASE_PATH: ${WAKEBOARD_BASE_PATH:-/wakeboard}

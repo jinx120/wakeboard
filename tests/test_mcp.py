@@ -100,6 +100,26 @@ ACCEPT = {"Accept": "application/json, text/event-stream", "Content-Type": "appl
 
 # ---- tests ---------------------------------------------------------------------
 
+async def test_mcp_base_path_alias(env):
+    from wakeboard.main import mount_mcp
+    app = FastAPI()
+    mount_mcp(app, env["app"].state.mcp, "wakeboard/")  # normalized to /wakeboard
+    async with _http(app) as http:
+        for path in ("/wakeboard/mcp", "/wakeboard/mcp/", "/mcp", "/mcp/"):
+            r = await http.post(path, json=INIT, headers=ACCEPT)
+            assert r.status_code == 401, path
+            assert r.headers["www-authenticate"] == "Bearer"
+        ok = await http.post("/wakeboard/mcp", json=INIT,
+                             headers={**ACCEPT, "Authorization": f"Bearer {env['token']}"})
+        assert ok.status_code == 200
+        assert (await http.post("/other/mcp", json=INIT, headers=ACCEPT)).status_code == 404
+    # /mcp still works in the unprefixed app, and the prefix is not served there.
+    async with _http(env["app"]) as http:
+        assert (await http.post("/wakeboard/mcp", json=INIT, headers=ACCEPT)).status_code == 404
+    async with mcp_client(env) as c:
+        assert {t.name for t in (await c.list_tools()).tools} == TOOLS
+
+
 async def test_tools_listed(env):
     async with mcp_client(env) as c:
         tools = {t.name: t for t in (await c.list_tools()).tools}
