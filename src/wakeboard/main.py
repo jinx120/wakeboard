@@ -11,6 +11,7 @@ from starlette.routing import Route
 from wakeboard.actions import Actions
 from wakeboard.api import build_api_router
 from wakeboard.audit import AuditLog
+from wakeboard.basepath import BasePathMiddleware, normalize
 from wakeboard.auth import MIN_PASSWORD, AuthStore
 from wakeboard.config import Settings
 from wakeboard.db import connect
@@ -104,6 +105,9 @@ def create_app(settings: Settings | None = None, *, prober=None, poller: Poller 
     app.include_router(build_api_router(service, auth))
     # MCP (/mcp) and web UI routers plug in here.
     mount_extras(app, service, auth)
+    base = os.environ.get("WAKEBOARD_BASE_PATH")
+    if base and normalize(base):
+        app.add_middleware(BasePathMiddleware, prefix=base)
     return app
 
 

@@ -168,6 +168,12 @@ untrusted software there.
 > Wakeboard can power off your machines, and its only protection is a password and a
 > token. Keep it on the tailnet (or LAN) only.
 
+### Serving under a path prefix
+
+Behind a path-stripping proxy such as `tailscale serve|funnel --set-path /wakeboard`,
+set `WAKEBOARD_BASE_PATH=/wakeboard`. Wakeboard then prefixes the links, redirects and
+cookie paths it emits (the proxy still strips the prefix on the way in).
+
 ## MCP connection
 
 With an API token (Settings → Rotate token):

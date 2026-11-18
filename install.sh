@@ -28,6 +28,7 @@ if [ ! -f "$ENVF" ]; then
   umask 077
   { echo "WAKEBOARD_DATA=$PREFIX/data"; echo "WAKEBOARD_PORT=$PORT"
     [ -n "${WAKEBOARD_PASSWORD:-}" ] && echo "WAKEBOARD_PASSWORD=$WAKEBOARD_PASSWORD"
+    [ -n "${WAKEBOARD_BASE_PATH:-}" ] && echo "WAKEBOARD_BASE_PATH=$WAKEBOARD_BASE_PATH"
     true; } > "$ENVF"
 fi
 
