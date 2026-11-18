@@ -191,6 +191,13 @@ claude mcp add --transport http wakeboard https://<host>/mcp --header "Authoriza
 Tools: `list_devices`, `device_status`, `wake`, `shutdown`, `reboot`, `wake_check`,
 `run_command` (only on devices with "Allow run_command" enabled).
 
+### Token in the URL (claude.ai connectors)
+
+claude.ai custom connectors cannot send an `Authorization` header, so
+`{base}/mcp/<API token>` is accepted too and treated exactly like a bearer header. The
+secret then lives in the URL (proxy and access logs, connector config), so rotate the
+token if it leaks. Prefer the header form wherever the client supports it.
+
 ## Safety model
 
 - **Confirmation for bulk destructive actions.** Shutdown or reboot of a group or `all`

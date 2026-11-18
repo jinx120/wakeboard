@@ -26,6 +26,21 @@ from wakeboard.web.routes import mount_web
 log = logging.getLogger(__name__)
 
 
+class PathTokenApp:
+    """For clients that cannot send an Authorization header (claude.ai custom
+    connectors): /mcp/<token> becomes `Authorization: Bearer <token>` and is then
+    checked by the same BearerAuthApp, so a wrong token gets the identical 401."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        token = (scope.get("path_params") or {}).get("token", "")
+        headers = [(k, v) for k, v in scope["headers"] if k != b"authorization"]
+        headers.append((b"authorization", b"Bearer " + token.encode("latin-1", "ignore")))
+        await self.inner(dict(scope, headers=headers), receive, send)
+
+
 def mount_mcp(app: FastAPI, mcp_app, base: str = "") -> None:
     """Serve the (already authenticated) MCP ASGI app at exactly /mcp (and /mcp/), plus
     {base}/mcp and {base}/mcp/ when a base path is set, with no redirect. Every alias
@@ -34,6 +49,9 @@ def mount_mcp(app: FastAPI, mcp_app, base: str = "") -> None:
     paths = ["/mcp", "/mcp/"] + ([f"{base}/mcp", f"{base}/mcp/"] if base else [])
     for path in paths:
         app.router.routes.append(Route(path, endpoint=mcp_app))
+    # Token-in-path alias: {base}/mcp/<token> (the token is the normal API token).
+    for prefix in ("", base) if base else ("",):
+        app.router.routes.append(Route(f"{prefix}/mcp/{{token}}", endpoint=PathTokenApp(mcp_app)))
     app.state.mcp = mcp_app
 
 

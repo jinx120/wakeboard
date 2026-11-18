@@ -100,6 +100,20 @@ ACCEPT = {"Accept": "application/json, text/event-stream", "Content-Type": "appl
 
 # ---- tests ---------------------------------------------------------------------
 
+async def test_mcp_token_in_path(env):
+    from wakeboard.main import mount_mcp
+    app = FastAPI()
+    mount_mcp(app, env["app"].state.mcp, "/wakeboard")
+    async with _http(app) as http:
+        for path in (f"/wakeboard/mcp/{env['token']}", f"/mcp/{env['token']}"):
+            r = await http.post(path, json=INIT, headers=ACCEPT)
+            assert r.status_code == 200, path
+        bad = await http.post("/wakeboard/mcp/wrong", json=INIT, headers=ACCEPT)
+        assert bad.status_code == 401 and bad.headers["www-authenticate"] == "Bearer"
+        # a path token never overrides nothing: header-less /mcp is still 401
+        assert (await http.post("/mcp", json=INIT, headers=ACCEPT)).status_code == 401
+
+
 async def test_mcp_base_path_alias(env):
     from wakeboard.main import mount_mcp
     app = FastAPI()
