@@ -6,7 +6,7 @@ from pathlib import Path
 @dataclass(frozen=True)
 class Settings:
     data_dir: Path
-    poll_interval: int = 30
+    poll_interval: int = 10
     wake_timeout: int = 300
     guest_timeout: int = 120
     shutdown_timeout: int = 300

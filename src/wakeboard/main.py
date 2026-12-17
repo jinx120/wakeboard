@@ -102,6 +102,7 @@ def create_app(settings: Settings | None = None, *, prober=None, poller: Poller 
                         else contextlib.nullcontext()):
                 yield
         finally:
+            await service.jobs.close()
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
@@ -118,6 +119,7 @@ def create_app(settings: Settings | None = None, *, prober=None, poller: Poller 
     app.state.runner = runner
     app.state.actions = actions
     app.state.state = state
+    app.state.jobs = service.jobs
 
     @app.get("/healthz")
     async def healthz():

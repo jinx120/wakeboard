@@ -1,4 +1,6 @@
 """Service facade: confirm / self rules, auditing, error degradation. All fakes."""
+import asyncio
+
 import pytest
 
 from wakeboard.actions import ActionResult, StageResult
@@ -24,8 +26,13 @@ class FakeActions:
             raise self.raise_for[device.name]
         return ActionResult(ok=True, stages=[StageResult(action, True, f"{action} done")])
 
-    async def wake(self, device, progress=None):
+    async def wake(self, device, progress=None, siblings=()):
         return await self._go("wake", device)
+
+    async def switch_os(self, device, siblings, progress=None):
+        if progress:
+            progress(StageResult("find", True, "live"))
+        return await self._go("switch_os", device, siblings=[s.name for s in siblings])
 
     async def shutdown(self, device, mode=None, progress=None):
         return await self._go("shutdown", device, mode=mode)
@@ -719,3 +726,156 @@ def test_detect_self_matches_tailscale_and_docker_bridge_addresses():
             Device(name="v6", host="fd7a:115c:a1e0::b93a:370d"), Device(name="other", host="10.0.0.9")]
     local = {"192.168.1.50", "100.101.102.103", "172.17.0.1", "fd7a:115c:a1e0::b93a:370d"}
     assert detect_self(devs, local_ips=lambda: local, resolve=lambda h: set()) == {"ts", "br", "v6"}
+
+
+# ---- dual boot: switch_os, siblings, jobs --------------------------------------------
+
+class UpProber:
+    """SSH answers only for the names in `up`."""
+    def __init__(self, *up):
+        self.up = set(up)
+
+    async def ssh_up(self, d):
+        return d.name in self.up
+
+    is_up = ssh_up
+
+
+@pytest.fixture
+def dual(repo, audit, actions, runner):
+    repo.add(Device(name="lin", host="192.0.2.1", groups=["desks"], machine="desk", os_label="Example Linux",
+                    boot_entry="example os", mac="02:00:00:00:00:01"))
+    repo.add(Device(name="win", host="192.0.2.2", groups=["desks"], machine="desk", os_label="Windows",
+                    type="windows", boot_entry="Example Windows"))
+    repo.add(Device(name="bare", host="192.0.2.3", machine="desk", os_label="Spare"))
+    return make_service(repo, audit, actions, runner, prober=UpProber("lin", "pve1"))
+
+
+async def test_device_dict_exposes_dual_boot(dual):
+    d = {x["name"]: x for x in await dual.list_devices()}
+    assert (d["win"]["machine"], d["win"]["os_label"], d["win"]["boot_entry"]) == ("desk", "Windows", "Example Windows")
+    assert d["win"]["siblings"] == ["bare", "lin"] and d["win"]["switchable"] is True
+    assert d["bare"]["switchable"] is False          # no boot entry
+    assert d["pve1"]["siblings"] == [] and d["pve1"]["switchable"] is False
+
+
+async def test_switch_os_needs_confirm_and_names_both_systems(dual, actions, audit):
+    for confirm in (False, "true", 1):
+        with pytest.raises(ConfirmationRequired) as ei:
+            await dual.switch_os("win", caller="api", confirm=confirm)
+        assert "Example Linux" in str(ei.value) and "Windows" in str(ei.value)
+        assert not isinstance(ei.value, SelfTargetRefused)
+    assert actions.calls == [] and audit.list()[0]["result"] == "refused: confirmation required"
+
+
+async def test_switch_os_runs_and_updates_state(dual, actions, audit):
+    live = []
+    dual.state.update({"lin": True, "win": False})
+    res = await dual.switch_os("win", caller="api", confirm=True, progress=lambda n, s: live.append((n, s.stage)))
+    assert res["win"]["ok"] and live == [("win", "find")]
+    assert actions.calls == [("switch_os", "win", {"siblings": ["bare", "lin"]})]
+    assert dual.state["win"] is True and dual.state["lin"] is False and dual.state["bare"] is False
+    done, attempt = audit.list()[:2]
+    assert attempt["result"].startswith("attempt: confirm=True targets=win | machine=desk")
+    assert done["action"] == "switch_os" and done["result"].startswith("ok")
+
+
+async def test_failed_switch_looks_which_system_runs(dual, actions):
+    actions.switch_os = lambda *a, **k: _failed_switch()
+    res = await dual.switch_os("win", caller="api", confirm=True)
+    assert not res["win"]["ok"] and dual.state["lin"] is True and dual.state["win"] is False
+
+
+async def _failed_switch():
+    return ActionResult(ok=False, stages=[StageResult("arrive", False, "came back in Example Linux instead")])
+
+
+async def test_switch_os_refusals(dual, actions, audit):
+    for target, exc, text in (("pve1", InvalidRequest, "dual-boot"), ("bare", InvalidRequest, "boot entry"),
+                              ("desks", InvalidRequest, "single"), ("all", InvalidRequest, "single"),
+                              ("nope", UnknownTarget, "nope")):
+        with pytest.raises(exc, match=text):
+            await dual.start("switch_os", target, "ui", confirm=True)
+        assert "refused" in audit.list()[0]["result"]
+    assert actions.calls == [] and dual.jobs.list() == []
+
+
+async def test_switch_os_self_rule_covers_every_sibling(dual, repo, actions):
+    d = repo.get("bare"); d.is_self = True; repo.update(d)
+    with pytest.raises(SelfTargetRefused, match="'bare' is the machine Wakeboard runs on"):
+        await dual.switch_os("win", caller="ui")
+    assert actions.calls == []
+
+
+async def test_bulk_power_off_only_touches_the_running_sibling(dual, actions):
+    with pytest.raises(ConfirmationRequired) as ei:
+        await dual.reboot("desks", caller="ui")
+    assert "1 device(s): lin." in str(ei.value) and "win" in str(ei.value)
+    assert set(await dual.shutdown("desks", caller="ui", confirm=True)) == {"lin"}
+    dual.prober.up = {"bare"}               # running, but not in the group
+    with pytest.raises(NoDevices, match="not running: lin, win"):
+        await dual.reboot("desks", caller="ui", confirm=True)
+    dual.prober.up = set()                  # nothing up: every sibling reports for itself
+    assert set(await dual.reboot("desks", caller="ui", confirm=True)) == {"lin", "win"}
+
+
+async def test_power_actions_update_state(svc):
+    assert (await svc.shutdown("pve1", caller="ui"))["pve1"]["ok"] and svc.state["pve1"] is False
+    assert (await svc.wake("pve1", caller="ui"))["pve1"]["ok"] and svc.state["pve1"] is True
+
+
+async def test_start_validates_before_a_job_exists(svc, audit, monkeypatch):
+    from wakeboard.service import AuditUnavailable
+    with pytest.raises(ConfirmationRequired):
+        await svc.start("shutdown", "all", "ui")
+    with pytest.raises(InvalidRequest):
+        await svc.start("shutdown", "pve1", "ui", mode="bogus")
+    with pytest.raises(UnknownTarget):
+        await svc.start("wake", "nope", "ui")
+    with pytest.raises(InvalidRequest):
+        await svc.start("explode", "pve1", "ui")
+
+    def broken(*a):
+        raise OSError("disk full")
+    monkeypatch.setattr(svc.audit._inner, "record", broken)
+    with pytest.raises(AuditUnavailable):
+        await svc.start("reboot", "pve1", "ui")
+    assert svc.jobs.list() == []
+
+
+@pytest.mark.parametrize("action,opts", [("wake", {}), ("shutdown", {"mode": "plain"}), ("reboot", {})])
+async def test_start_runs_the_same_action_as_a_job(svc, actions, action, opts):
+    job = await svc.start(action, "pve1", "ui", **opts)
+    assert svc.jobs.get(job.id)["state"] == "running"
+    await svc.jobs.wait(job.id)
+    await asyncio.sleep(0)
+    d = svc.jobs.get(job.id)
+    assert d["state"] == "ok" and d["devices"] == ["pve1"] and [c[0] for c in actions.calls] == [action]
+
+
+async def test_interrupted_job_is_audited(svc, actions, audit):
+    async def hang(*a, **k):
+        await asyncio.Event().wait()
+    actions.reboot = hang
+    job = await svc.start("reboot", "pve1", "ui")
+    await asyncio.sleep(0.01)
+    await svc.jobs.close()
+    assert svc.jobs.get(job.id)["state"] == "failed"
+    assert audit.list()[0]["result"] == "interrupted: outcome unknown"
+
+
+async def test_switch_os_goes_on_when_the_caller_disconnects(dual, actions):
+    gate = asyncio.Event()
+
+    async def slow(device, siblings, progress=None):
+        await gate.wait()
+        return ActionResult(ok=True, stages=[])
+    actions.switch_os = slow
+    t = asyncio.create_task(dual.switch_os("win", caller="mcp", confirm=True))
+    await asyncio.sleep(0.01)
+    t.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t
+    gate.set()
+    await asyncio.sleep(0.01)
+    assert dual.jobs.list()[0]["state"] == "ok" and dual.state["win"] is True

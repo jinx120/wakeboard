@@ -20,7 +20,7 @@ def test_settings_from_env(monkeypatch, tmp_path):
     monkeypatch.setenv("WAKEBOARD_DATA", str(tmp_path))
     s = Settings.from_env()
     assert s.data_dir == Path(tmp_path)
-    assert (s.poll_interval, s.wake_timeout, s.guest_timeout) == (30, 300, 120)
+    assert (s.poll_interval, s.wake_timeout, s.guest_timeout) == (10, 300, 120)
 
 
 def test_migration_adds_wol_method_keeping_data(tmp_path):

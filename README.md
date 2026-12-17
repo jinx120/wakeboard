@@ -231,7 +231,7 @@ token if it leaks. Prefer the header form wherever the client supports it.
 
 - **Timeouts are not configurable.** There is no settings UI (or environment variable)
   for them; the defaults are a 300 s wake timeout, 120 s per-guest shutdown timeout,
-  300 s host shutdown timeout and 30 s status poll interval.
+  300 s host shutdown timeout and 10 s status poll interval.
 - **One SSH key for all devices.** Wakeboard generates a single global key pair and
   enrolls it on every device; generating a separate key per device is not supported.
 

@@ -484,7 +484,7 @@ def test_token_shown_once_on_rotate(authed):
     later = c.get("/settings")
     assert token not in later.text
     assert authed["keystore"].public_key().split()[1] in later.text
-    assert "30" in later.text   # poll interval default
+    assert "10 s" in later.text   # poll interval default
 
 
 def test_change_password(authed):

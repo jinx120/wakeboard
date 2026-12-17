@@ -195,7 +195,7 @@ def _failed(res: ActionResult) -> StageResult | None:
 
 
 async def wake_test(actions, repo, audit, device: Device, caller: str = "ui",
-                    now=time.time) -> ActionResult:
+                    now=time.time, progress=None) -> ActionResult:
     """Shut the device down, wake it, and stamp the outcome on the device.
 
     A shutdown rejected by lock/precheck means the test never ran: nothing is
@@ -219,7 +219,7 @@ async def wake_test(actions, repo, audit, device: Device, caller: str = "ui",
     stages: list[StageResult] = []
     shut_down = False
     try:
-        down = await actions.shutdown(device)
+        down = await actions.shutdown(device, progress=progress)
         stages.extend(down.stages)
         if not down.ok:
             bad = _failed(down)
@@ -230,7 +230,7 @@ async def wake_test(actions, repo, audit, device: Device, caller: str = "ui",
             stamp(f"fail: shutdown: {(bad.detail or bad.stage) if bad else 'unknown'}")
             return ActionResult(ok=False, stages=stages)
         shut_down = True
-        up = await actions.wake(device)
+        up = await actions.wake(device, progress=progress)
         stages.extend(up.stages)
         bad = _failed(up)
         if up.ok:

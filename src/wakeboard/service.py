@@ -14,14 +14,15 @@ import re
 import socket
 import threading
 import time
-from dataclasses import asdict, replace
-from typing import Callable, Iterable
+from dataclasses import asdict, dataclass, replace
+from typing import Awaitable, Callable, Iterable
 
 from wakeboard.actions import ActionResult, StageResult
-from wakeboard.devices import VALID_SHUTDOWN_MODES, Device
+from wakeboard.devices import VALID_SHUTDOWN_MODES, Device, siblings as _siblings
 from wakeboard.actions import LOCKED
+from wakeboard.jobs import Job, JobManager, JobProgress
 from wakeboard.ssh import ConnectFailed, HostKeyChanged, SudoRequired
-from wakeboard.status import InfoCache, collect_info as _collect_info
+from wakeboard.status import InfoCache, answering, collect_info as _collect_info
 from wakeboard.targets import NoDevices, UnknownTarget, is_bulk, resolve_targets
 from wakeboard.wolenable import PRESETS, enable_wol as _enable_wol
 from wakeboard.wolcheck import adopt_mac, WolReport, wake_test as _wake_test, wol_check as _wol_check
@@ -57,6 +58,22 @@ class InvalidRequest(ValueError):
 
 class AuditUnavailable(Exception):
     """The pre-action audit row could not be written; nothing destructive was run."""
+
+
+@dataclass
+class Plan:
+    """An action that passed every check (and has its attempt on record): `run(progress)`
+    does it. Awaited directly, or handed to the JobManager."""
+    kind: str
+    target: str
+    title: str
+    devices: list[str]
+    run: Callable[[JobProgress | None], Awaitable[dict]]
+
+
+def _on(progress: JobProgress | None, name: str):
+    """The Actions progress callback for one device."""
+    return (lambda s: progress(name, s)) if progress is not None else None
 
 
 # ---- sqlite write serialization ------------------------------------------------
@@ -301,7 +318,8 @@ class Service:
                  lock=None, info_cache: InfoCache | None = None,
                  local_ips: Callable[[], Iterable[str]] = default_local_ips,
                  resolve: Callable[[str], Iterable[str]] = default_resolve,
-                 collect_info=_collect_info, clock=time.monotonic):
+                 collect_info=_collect_info, clock=time.monotonic,
+                 jobs: JobManager | None = None):
         self.lock = lock if lock is not None else threading.RLock()
         self.repo = repo if isinstance(repo, LockedRepo) else LockedRepo(repo, self.lock)
         self.audit = audit if isinstance(audit, LockedAudit) else LockedAudit(audit, self.lock)
@@ -310,6 +328,7 @@ class Service:
         self.prober = prober
         self.state = state       # shared with the Poller, mutated in place
         self.info_cache = info_cache or InfoCache()
+        self.jobs = jobs or JobManager()
         self._local_ips, self._resolve = local_ips, resolve
         self._collect_info = collect_info
         self._wol_check = _wol_check
@@ -371,10 +390,14 @@ class Service:
         if bulk:
             excluded = sorted(d.name for d in devices if d.name in selfs)
             devices = [d for d in devices if d.name not in selfs]
+            idle = await self._idle_siblings(devices) if destructive else set()
+            devices = [d for d in devices if d.name not in idle]
             if not devices:
                 self._audit(caller, target, action, "refused: no eligible devices")
+                why = ([f"excluded: {', '.join(excluded)}"] if excluded else []) + (
+                    [f"not running: {', '.join(sorted(idle))}"] if idle else [])
                 raise NoDevices(f"no eligible devices in '{target}'"
-                                + (f" (excluded: {', '.join(excluded)})" if excluded else ""))
+                                + (f" ({'; '.join(why)})" if why else ""))
             if destructive and not confirm:
                 names = ", ".join(d.name for d in devices)
                 msg = (f"{action} of '{target}' affects {len(devices)} device(s): {names}. "
@@ -382,6 +405,8 @@ class Service:
                 if excluded:
                     msg += (f" Excluded because they run or host Wakeboard: "
                             f"{', '.join(excluded)} (name one explicitly to target it).")
+                if idle:
+                    msg += f" Skipped because their machine runs another system: {', '.join(sorted(idle))}."
                 self._audit(caller, target, action, "refused: confirmation required")
                 raise ConfirmationRequired(msg)
         else:
@@ -393,6 +418,20 @@ class Service:
                     self._audit(caller, target, action, "refused: self target needs confirm")
                     raise SelfTargetRefused(_self_warning(d.name))
         return devices
+
+    async def _idle_siblings(self, devices: list[Device]) -> set[str]:
+        """Names of the systems that are not running on a dual-boot machine that is up."""
+        machines = {d.machine for d in devices if d.machine}
+        if not machines:
+            return set()
+        up = await answering(self.prober, [d for d in self.repo.list() if d.machine in machines])
+        running = {d.machine for d in up}
+        return {d.name for d in devices if d.machine in running} - {d.name for d in up}
+
+    def _note_up(self, d: Device, up: bool) -> None:
+        """Show the outcome of an action at once instead of after the next poll."""
+        self.state[d.name] = up
+        self.info_cache.drop(d.name)  # uptime and friends are from before
 
     def _single(self, target: str, caller: str, action: str) -> Device:
         d = self.repo.get(target)
@@ -409,6 +448,7 @@ class Service:
             try:
                 out = await fn(d)
             except asyncio.CancelledError:
+                self._audit(caller, d.name, action, "interrupted: outcome unknown")
                 raise
             except Exception as e:
                 _log_failure(action, d.name, e)
@@ -426,13 +466,16 @@ class Service:
 
     # -- read-only
 
-    def _device_dict(self, d: Device, selfs: set[str]) -> dict:
+    def _device_dict(self, d: Device, selfs: set[str], devices: list[Device]) -> dict:
+        others = _siblings(d, devices)
         info = self.info_cache.get(d.name)
         return {
             "name": d.name, "host": d.host, "ssh_user": d.ssh_user, "ssh_port": d.ssh_port,
             "mac": d.mac, "broadcast": d.broadcast, "type": d.type, "groups": list(d.groups),
             "allow_run_command": d.allow_run_command, "shutdown_mode": d.shutdown_mode,
             "wol_method": d.wol_method,
+            "machine": d.machine, "os_label": d.os_label, "boot_entry": d.boot_entry,
+            "siblings": [s.name for s in others], "switchable": bool(others and d.boot_entry),
             "notes": d.notes, "bios_verified": d.bios_verified,
             "is_self": d.name in selfs, "host_key_ack": d.host_key_ack,
             "wake_test_result": d.wake_test_result, "wake_test_at": d.wake_test_at,
@@ -443,7 +486,7 @@ class Service:
     async def list_devices(self) -> list[dict]:
         devices = self.repo.list()
         selfs = await self._self_names(devices)
-        return [self._device_dict(d, selfs) for d in devices]
+        return [self._device_dict(d, selfs, devices) for d in devices]
 
     async def device_status(self, target: str) -> dict:
         devices = resolve_targets(self.repo, target)
@@ -480,19 +523,48 @@ class Service:
                 "status": "unreachable", "up": None, "info": None, "error": _err(r)}
         return out
 
-    # -- power actions
+    # -- actions
+    #
+    # Each action is a _plan_*: every check, refusal and attempt record, before anything
+    # runs. The public methods run the plan and wait; start() runs it as a job.
 
-    async def wake(self, target: str, caller: str) -> dict:
+    async def start(self, action: str, target: str, caller: str, **options) -> Job:
+        """Validate now (raising exactly what the waiting method would raise), then run in
+        the background. `options`: confirm, mode or preset, as that method takes them."""
+        plan = self._PLANS.get(action)
+        if plan is None:
+            raise InvalidRequest(f"unknown action: {str(action)[:30]!r}")
+        p = await plan(self, target, caller, **options)
+        return self._start(p, p.run)
+
+    def _start(self, p: Plan, run) -> Job:
+        return self.jobs.start(p.kind, p.target, p.title, p.devices, run)
+
+    async def wake(self, target: str, caller: str, progress: JobProgress | None = None) -> dict:
+        return await (await self._plan_wake(target, caller)).run(progress)
+
+    async def _plan_wake(self, target: str, caller: str) -> Plan:
         devices = await self._targets(target, caller, "wake", destructive=False, confirm=False)
+        everyone = self.repo.list()
 
-        async def fn(d: Device) -> dict:
-            if not d.mac:
-                return _fail_dict("no MAC configured; run wake_check to discover one")
-            return _result_dict(await self.actions.wake(d))
-        return await self._run_each(devices, caller, "wake", fn)
+        async def run(progress: JobProgress | None = None) -> dict:
+            async def fn(d: Device) -> dict:
+                others = _siblings(d, everyone)
+                if not d.mac and not others:
+                    return _fail_dict("no MAC configured; run wake_check to discover one")
+                res = await self.actions.wake(d, progress=_on(progress, d.name), siblings=others)
+                if res.ok:
+                    self._note_up(d, True)
+                return _result_dict(res)
+            return await self._run_each(devices, caller, "wake", fn)
+        return Plan("wake", target, f"Wake {target}", [d.name for d in devices], run)
 
     async def shutdown(self, target: str, caller: str, mode: str | None = None,
-                       confirm: bool = False) -> dict:
+                       confirm: bool = False, progress: JobProgress | None = None) -> dict:
+        return await (await self._plan_shutdown(target, caller, mode, confirm)).run(progress)
+
+    async def _plan_shutdown(self, target: str, caller: str, mode: str | None = None,
+                             confirm: bool = False) -> Plan:
         confirm = confirm is True  # JSON-ish "false", "0", 1 are NOT confirmation
         if mode is not None and mode not in VALID_SHUTDOWN_MODES:
             self._audit(caller, target, "shutdown", f"refused: invalid mode {mode!r}")
@@ -501,20 +573,91 @@ class Service:
         label = f"shutdown {mode}" if mode else "shutdown"
         self._audit_attempt(caller, target, label, confirm, devices)
 
-        async def fn(d: Device) -> dict:
-            return _result_dict(await self.actions.shutdown(d, mode=mode))
-        return await self._run_each(devices, caller, label, fn)
+        async def run(progress: JobProgress | None = None) -> dict:
+            async def fn(d: Device) -> dict:
+                res = await self.actions.shutdown(d, mode=mode, progress=_on(progress, d.name))
+                if res.ok:
+                    self._note_up(d, False)
+                return _result_dict(res)
+            return await self._run_each(devices, caller, label, fn)
+        return Plan("shutdown", target, f"Shut down {target}", [d.name for d in devices], run)
 
-    async def reboot(self, target: str, caller: str, confirm: bool = False) -> dict:
+    async def reboot(self, target: str, caller: str, confirm: bool = False,
+                     progress: JobProgress | None = None) -> dict:
+        return await (await self._plan_reboot(target, caller, confirm)).run(progress)
+
+    async def _plan_reboot(self, target: str, caller: str, confirm: bool = False) -> Plan:
         confirm = confirm is True  # JSON-ish "false", "0", 1 are NOT confirmation
         devices = await self._targets(target, caller, "reboot", destructive=True, confirm=confirm)
         self._audit_attempt(caller, target, "reboot", confirm, devices)
 
-        async def fn(d: Device) -> dict:
-            return _result_dict(await self.actions.reboot(d))
-        return await self._run_each(devices, caller, "reboot", fn)
+        async def run(progress: JobProgress | None = None) -> dict:
+            async def fn(d: Device) -> dict:
+                res = await self.actions.reboot(d, progress=_on(progress, d.name))
+                if res.ok:
+                    self._note_up(d, True)
+                return _result_dict(res)
+            return await self._run_each(devices, caller, "reboot", fn)
+        return Plan("reboot", target, f"Reboot {target}", [d.name for d in devices], run)
+
+    async def switch_os(self, target: str, caller: str, confirm: bool = False,
+                        progress: JobProgress | None = None) -> dict:
+        """Restart a dual-boot machine into the system that device `target` describes.
+
+        Runs as a job even when the caller waits: a client that disconnects must not stop a
+        switch halfway, with the one-time boot entry set and the restart not sent."""
+        p = await self._plan_switch_os(target, caller, confirm)
+
+        async def run(job_progress: JobProgress) -> dict:
+            def both(name: str, s: StageResult) -> None:
+                job_progress(name, s)
+                if progress is not None:
+                    progress(name, s)
+            return await p.run(both)
+        return await self.jobs.wait(self._start(p, run).id)
+
+    async def _plan_switch_os(self, target: str, caller: str, confirm: bool = False) -> Plan:
+        confirm = confirm is True  # JSON-ish "false", "0", 1 are NOT confirmation
+        d = self._single(target, caller, "switch_os")
+        everyone = self.repo.list()
+        others = _siblings(d, everyone)
+        problem = (None if others and d.boot_entry else
+                   f"no boot entry is configured for '{d.name}'" if others else
+                   f"'{d.name}' is not part of a dual-boot machine (no other device has the same machine name)")
+        if problem:
+            self._audit(caller, d.name, "switch_os", f"refused: {problem}")
+            raise InvalidRequest(problem)
+        selfs = await self._self_names(everyone)
+        if not confirm:
+            up = await answering(self.prober, [d, *others])
+            now = (f"It is already running {d.label}." if d in up else
+                   f"It is running {up[0].label} ('{up[0].name}') now, which will be restarted: everything "
+                   f"on it stops." if up else "It does not answer right now.")
+            msg = f"switch_os starts {d.label} ('{d.name}') on machine '{d.machine}'. {now}"
+            own = next((x.name for x in (d, *others) if x.name in selfs), None)
+            if own is not None:
+                self._audit(caller, d.name, "switch_os", "refused: self target needs confirm")
+                raise SelfTargetRefused(f"{msg} {_self_warning(own)}")
+            self._audit(caller, d.name, "switch_os", "refused: confirmation required")
+            raise ConfirmationRequired(f"{msg} Re-send with confirm=true to proceed.")
+        self._audit_attempt(caller, d.name, "switch_os", confirm, [d],
+                            f"machine={d.machine} other systems={','.join(s.name for s in others)}")
+
+        async def run(progress: JobProgress | None = None) -> dict:
+            async def fn(d: Device) -> dict:
+                res = await self.actions.switch_os(d, others, progress=_on(progress, d.name))
+                # After a failure only a look tells which system runs, if any.
+                up = [d] if res.ok else await answering(self.prober, [d, *others])
+                for x in (d, *others):
+                    self._note_up(x, x in up)
+                return _result_dict(res)
+            return await self._run_each([d], caller, "switch_os", fn)
+        return Plan("switch_os", d.name, f"Switch {d.machine} to {d.label}", [d.name], run)
 
     async def wake_check(self, target: str, caller: str) -> dict:
+        return await (await self._plan_wake_check(target, caller)).run(None)
+
+    async def _plan_wake_check(self, target: str, caller: str) -> Plan:
         devices = await self._targets(target, caller, "wake_check", destructive=False, confirm=False)
 
         async def fn(d: Device) -> dict:
@@ -537,47 +680,69 @@ class Service:
             return {"ok": True, "status": "checked", "report": asdict(rep), "ready": ready,
                     "mac_adopted": adopted, "stages": [asdict(StageResult("wol_check", True, detail))],
                     "error": None}
-        return await self._run_each(devices, caller, "wake_check", fn)
+
+        async def run(progress: JobProgress | None = None) -> dict:
+            return await self._run_each(devices, caller, "wake_check", fn)
+        return Plan("wake_check", target, f"Check Wake-on-LAN on {target}", [d.name for d in devices], run)
 
     async def enable_wol(self, target: str, caller: str, preset: str = "auto") -> dict:
         """Persistently enable Wake-on-LAN on one device over SSH (mutates the remote system)."""
+        return await (await self._plan_enable_wol(target, caller, preset)).run(None)
+
+    async def _plan_enable_wol(self, target: str, caller: str, preset: str = "auto") -> Plan:
         d = self._single(target, caller, "enable_wol")
         if preset not in PRESETS:
             self._audit(caller, d.name, "enable_wol", f"refused: unknown preset {str(preset)[:30]!r}")
             raise InvalidRequest(f"unknown preset '{str(preset)[:30]}'; choose one of: {', '.join(PRESETS)}")
         self._audit_attempt(caller, d.name, "enable_wol", None, [d], detail=f"preset={preset}")
-        try:
-            res, mac = await self._enable_wol(self.runner, d, preset)
-            out = _result_dict(res)
-            if mac and not d.mac:
-                with self.lock:  # re-read + set only mac, atomically w.r.t. other writers
-                    if adopt_mac(self.repo, d, WolReport(None, mac, False, "", None)):
-                        out["stages"].append(asdict(StageResult("adopt", True, f"adopted MAC {mac}")))
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            _log_failure("enable_wol", d.name, e)
-            out = _fail_dict(_err(e))
-        self._audit(caller, d.name, "enable_wol", f"preset={preset} {_summary(out)}"[:_AUDIT_MAX])
-        return {d.name: out}
 
-    async def wake_test(self, target: str, caller: str) -> dict:
+        async def run(progress: JobProgress | None = None) -> dict:
+            try:
+                res, mac = await self._enable_wol(self.runner, d, preset)
+                out = _result_dict(res)
+                if mac and not d.mac:
+                    with self.lock:  # re-read + set only mac, atomically w.r.t. other writers
+                        if adopt_mac(self.repo, d, WolReport(None, mac, False, "", None)):
+                            out["stages"].append(asdict(StageResult("adopt", True, f"adopted MAC {mac}")))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                _log_failure("enable_wol", d.name, e)
+                out = _fail_dict(_err(e))
+            self._audit(caller, d.name, "enable_wol", f"preset={preset} {_summary(out)}"[:_AUDIT_MAX])
+            return {d.name: out}
+        return Plan("enable_wol", d.name, f"Enable Wake-on-LAN on {d.name}", [d.name], run)
+
+    async def wake_test(self, target: str, caller: str, progress: JobProgress | None = None) -> dict:
         """Shut down + wake one device and stamp the result (wolcheck audits outcomes)."""
+        return await (await self._plan_wake_test(target, caller)).run(progress)
+
+    async def _plan_wake_test(self, target: str, caller: str) -> Plan:
         d = self._single(target, caller, "wake_test")
         selfs = await self._self_names(self.repo.list())
         dev = replace(d, is_self=d.is_self or d.name in selfs)
         if not dev.is_self:  # a self device is refused below without running anything
             self._audit_attempt(caller, d.name, "wake_test", None, [d])
-        try:
-            res = await self._wake_test(self.actions, self.repo, self.audit, dev, caller=caller)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:  # wolcheck already stamped + audited "error: ..."
-            return {d.name: _fail_dict(_err(e))}
-        out = _result_dict(res)
-        if dev.is_self:
-            self._audit(caller, d.name, "wake_test", f"refused: {_summary(out)}")
-        return {d.name: out}
+
+        async def run(progress: JobProgress | None = None) -> dict:
+            try:
+                res = await self._wake_test(self.actions, self.repo, self.audit, dev, caller=caller,
+                                            progress=_on(progress, d.name))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # wolcheck already stamped + audited "error: ..."
+                return {d.name: _fail_dict(_err(e))}
+            out = _result_dict(res)
+            if dev.is_self:
+                self._audit(caller, d.name, "wake_test", f"refused: {_summary(out)}")
+            elif res.ok:
+                self._note_up(d, True)
+            return {d.name: out}
+        return Plan("wake_test", d.name, f"Wake test {d.name}", [d.name], run)
+
+    _PLANS = {"wake": _plan_wake, "shutdown": _plan_shutdown, "reboot": _plan_reboot,
+              "switch_os": _plan_switch_os, "wake_check": _plan_wake_check,
+              "enable_wol": _plan_enable_wol, "wake_test": _plan_wake_test}
 
     async def run_command(self, target: str, cmd: str, caller: str) -> dict:
         d = self._single(target, caller, "run_command")
