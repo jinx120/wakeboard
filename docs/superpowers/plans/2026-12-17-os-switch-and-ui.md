@@ -62,6 +62,6 @@ Server-rendered Jinja, htmx stays for simple swaps, one small vanilla `static/ap
 - [x] basepath: app.js reads the prefix from a `data-base` attribute on <body>. Manifest start_url/scope relative.
 
 ## Task 3: verify, document, ship
-- [ ] Full pytest; browser check at 390 px and 1280 px, light and dark, with and without base path, against a fake backend.
-- [ ] README: dual boot section (what boot_entry is, how to list entries), jobs, switch_os API/MCP.
+- [x] Full pytest; browser check at 390 px and 1280 px, light and dark, with and without base path, against a fake backend.
+- [x] README: dual boot section (what boot_entry is, how to list entries), jobs, switch_os API/MCP.
 - [ ] Review diff, merge to main, push, wait for the image build, deploy, live check.

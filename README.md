@@ -72,7 +72,7 @@ curl -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
 ```
 
 Endpoints: `GET /devices`, `GET /devices/{target}/status`, `POST /wake`, `/shutdown`,
-`/reboot`, `/wake_check`, `/run_command`. Bodies are `{"target": ..., "confirm": bool,
+`/reboot`, `/switch_os`, `/wake_check`, `/run_command`. Bodies are `{"target": ..., "confirm": bool,
 "mode": ...}`. A target is a device name, a group name, or `all`.
 `GET /healthz` is the only unauthenticated endpoint.
 
@@ -180,6 +180,32 @@ addition to `/mcp`, for proxies that pass the prefix through unstripped. Bearer 
 applies on every alias. `docker-compose.yml` sets it to `/wakeboard`; change or clear it
 if you serve Wakeboard at another path or at the root.
 
+## Dual-boot machines
+
+Wakeboard can restart a dual-boot machine into its other system from one card.
+
+Add one device per system, each with its own address, SSH user and type, and fill in the
+**Dual boot** section of the form on each:
+
+| Field | Meaning |
+|---|---|
+| Machine | The same name on every system of that computer, e.g. `desk`. This joins them on one card. |
+| System name | What to call this system, e.g. `Proxmox` or `Windows`. |
+| Boot entry | The exact description of the UEFI boot entry that starts this system. |
+
+List the boot entries with `efibootmgr` on Linux, or `bcdedit /enum firmware` in an
+administrator PowerShell on Windows. The description must match exactly one entry.
+
+A switch stops guests first when it leaves a Proxmox node in `graceful-proxmox` mode, sets
+the entry for the **next start only**, reads it back, restarts, and reports success only when
+the other system answers. The permanent boot order is never changed. If the entry cannot be
+verified, nothing is restarted. Both systems need Wakeboard's SSH key; Linux needs UEFI boot
+and `efibootmgr` (plus `NOPASSWD` sudo for it when not root), Windows needs an administrator
+login. `bcdedit` output is read in its English form.
+
+Over REST it is `POST /api/v1/switch_os` with `{"target": "<device to start>", "confirm": true}`;
+over MCP it is the `switch_os` tool. Both refuse without `confirm`.
+
 ## MCP connection
 
 With an API token (Settings → Rotate token):
@@ -188,7 +214,7 @@ With an API token (Settings → Rotate token):
 claude mcp add --transport http wakeboard https://<host>/mcp --header "Authorization: Bearer <token>"
 ```
 
-Tools: `list_devices`, `device_status`, `wake`, `shutdown`, `reboot`, `wake_check`,
+Tools: `list_devices`, `device_status`, `wake`, `shutdown`, `reboot`, `switch_os`, `wake_check`,
 `run_command` (only on devices with "Allow run_command" enabled).
 
 ### Token in the URL (claude.ai connectors)
