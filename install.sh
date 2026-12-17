@@ -41,7 +41,7 @@ After=network-online.target
 
 [Service]
 EnvironmentFile=$ENVF
-ExecStart=$PREFIX/venv/bin/uvicorn wakeboard.main:app --host 0.0.0.0 --port \${WAKEBOARD_PORT}
+ExecStart=$PREFIX/venv/bin/uvicorn wakeboard.main:app --host 0.0.0.0 --port \${WAKEBOARD_PORT} --timeout-graceful-shutdown 5
 Restart=on-failure
 
 [Install]
@@ -55,5 +55,5 @@ UNIT
   echo "installed: systemctl --user status wakeboard   (http://localhost:$PORT)"
 else
   echo "no user systemd; run manually:"
-  echo "  set -a; . $ENVF; set +a; $PREFIX/venv/bin/uvicorn wakeboard.main:app --host 0.0.0.0 --port \$WAKEBOARD_PORT"
+  echo "  set -a; . $ENVF; set +a; $PREFIX/venv/bin/uvicorn wakeboard.main:app --host 0.0.0.0 --port \$WAKEBOARD_PORT --timeout-graceful-shutdown 5"
 fi
