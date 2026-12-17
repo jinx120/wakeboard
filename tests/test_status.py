@@ -219,3 +219,30 @@ async def test_windows_info_is_minimal_and_skips_posix_script():
 async def test_windows_info_failure_raises():
     with pytest.raises(InfoError):
         await collect_info(FakeRunner(RunResult("", "x", 1)), dev(type="windows"))
+
+
+async def test_ssh_up_ignores_ping_and_refuses_unsafe_hosts():
+    assert await Prober(ping=_false, tcp=_true).ssh_up(dev())
+    assert not await Prober(ping=_true, tcp=_false).ssh_up(dev())
+    assert not await Prober(ping=_true, tcp=_true).ssh_up(Device(name="x", host="-f"))
+
+
+async def test_poller_never_blanks_state_or_overwrites_newer_values(conn):
+    from wakeboard.devices import DeviceRepo
+    repo = DeviceRepo(conn)
+    for n in ("a", "b"):
+        repo.add(Device(name=n, host="h"))
+    state = {"a": False, "b": True, "gone": True}
+
+    class P:
+        async def is_up(self, d):
+            assert {"a", "b"} <= set(state)
+            if d.name == "a":
+                state["a"] = True      # an action finished while this probe was running
+            return False
+
+    async def stop(s):
+        raise asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError):
+        await Poller(sleep=stop).run(repo, P(), state, 1)
+    assert state == {"a": True, "b": False}

@@ -84,6 +84,25 @@ class Prober:
             return True
         return await self._safe(self.ping, device)
 
+    async def ssh_up(self, device: Device) -> bool:
+        """Only the SSH port counts: ping says nothing about which system answers,
+        and Windows ignores it by default."""
+        return _safe_host(device.host) and await self._safe(self.tcp, device)
+
+
+async def answering(prober, devices: list[Device]) -> list[Device]:
+    """The devices whose SSH port answers right now, in the given order."""
+    probe = getattr(prober, "ssh_up", None) or prober.is_up
+
+    async def one(d: Device) -> bool:
+        try:
+            return bool(await probe(d))
+        except Exception:
+            log.exception("ssh probe of %s failed", d.name)
+            return False
+    ups = await asyncio.gather(*(one(d) for d in devices))
+    return [d for d, up in zip(devices, ups) if up]
+
 
 # ---- rich info ---------------------------------------------------------------
 
@@ -167,6 +186,9 @@ class InfoCache:
     def put(self, name: str, info: Info) -> None:
         self._d[name] = (self.clock(), info)
 
+    def drop(self, name: str) -> None:
+        self._d.pop(name, None)
+
 
 # ---- poller --------------------------------------------------------------------
 
@@ -195,8 +217,13 @@ class Poller:
                 log.exception("poller: listing devices failed")
                 devices = None
             if devices is not None:
+                before = dict(state)
                 results = await asyncio.gather(*(self._probe(sem, prober, d) for d in devices))
-                new = {d.name: r for d, r in zip(devices, results)}
-                state.clear()
-                state.update(new)
+                # Update in place: readers never see a blank state, and a value that an
+                # action wrote while this round was probing is newer than our result.
+                for d, up in zip(devices, results):
+                    if state.get(d.name) == before.get(d.name):
+                        state[d.name] = up
+                for name in before.keys() - {d.name for d in devices}:
+                    state.pop(name, None)
             await self.sleep(interval)

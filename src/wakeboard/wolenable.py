@@ -4,13 +4,12 @@ Remote-derived strings (NIC names, connection names) are validated (_NIC_OK) or
 shlex-quoted before they reach a command line, and file contents are written
 with printf from quoted literals - never interpolated raw.
 """
-import base64
 import re
 import shlex
 
 from wakeboard.actions import ActionResult, StageResult
 from wakeboard.devices import Device
-from wakeboard.ssh import RunResult
+from wakeboard.ssh import RunResult, powershell as _ps
 from wakeboard.wol import normalize_mac
 from wakeboard.wolcheck import _NIC_OK, _priv, _short, parse_ethtool_wol, wol_check
 
@@ -73,11 +72,6 @@ def build_script(preset: str, nic: str, mac: str | None, conn: str | None = None
     else:
         raise ValueError(f"not a Linux preset: {preset}")
     return "; ".join(p.strip().rstrip(";").strip() for p in parts)
-
-
-def _ps(script: str) -> str:
-    enc = base64.b64encode(script.encode("utf-16-le")).decode()
-    return f"powershell -NoProfile -NonInteractive -EncodedCommand {enc}"
 
 
 def _win_script(mac: str | None, verify: bool = False) -> str:

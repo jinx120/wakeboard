@@ -1,4 +1,4 @@
-"""Power actions: wake, shutdown (plain / graceful Proxmox), reboot.
+"""Power actions: wake, shutdown (plain / graceful Proxmox), reboot, OS switch.
 
 Every action is a sequence of stages. A failed stage stops the later stages and
 the overall result is ok only if every stage was ok, so an action never reports
@@ -8,16 +8,19 @@ Guest IDs used in commands only ever come from parse_qm_list / parse_pct_list,
 which return ints; raw remote text never reaches a command line.
 """
 import asyncio
+import contextlib
 import logging
 import re
 import time
 from dataclasses import dataclass
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Iterable
 
 import asyncssh
 
+from wakeboard import bootswitch
 from wakeboard.devices import VALID_SHUTDOWN_MODES, Device
 from wakeboard.ssh import AuthFailed, ConnectFailed, HostKeyChanged, RunResult, SudoRequired
+from wakeboard.status import answering
 from wakeboard.wol import send_magic
 
 log = logging.getLogger(__name__)
@@ -51,6 +54,12 @@ _NOT_A_DROP = (*_PERMANENT, ConnectFailed, ConnectionRefusedError)
 # "down" needs a sustained run of failed probes, so a ping blip is never read as off.
 DOWN_PROBES = 3
 DOWN_SECONDS = 10.0
+
+# OS switch: consecutive SSH port probes that count as "left" / "came back".
+SWITCH_PROBES = 2
+# A system can still answer for a moment while it shuts down; no computer restarts this
+# fast, so an answer from the old system before this is not "it came back".
+SWITCH_GRACE = 15.0
 
 _VMID = re.compile(r"[1-9][0-9]{0,8}")
 
@@ -87,6 +96,10 @@ def _err(e: BaseException) -> str:
     return f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
 
 
+def _restart_cmd(device: Device) -> str:
+    return "shutdown /r /t 0" if device.type == "windows" else "reboot"
+
+
 class _Abort(Exception):
     """Stop polling a stage now with this detail (permanent failure)."""
 
@@ -94,6 +107,7 @@ class _Abort(Exception):
 class Actions:
     poll_interval: float = 5.0
     down_interval: float = 2.0  # short, so a fast reboot's down window is not missed
+    arrive_interval: float = 3.0
     force_stop_timeout: float = 60.0
     cmd_timeout: float = 30.0
 
@@ -113,13 +127,18 @@ class Actions:
         key = device.id or device.name
         return self._locks.setdefault(key, asyncio.Lock())
 
-    async def _locked(self, device: Device, fn) -> ActionResult:
-        lock = self._lock(device)
-        if lock.locked():
+    async def _locked(self, devices: Iterable[Device], fn) -> ActionResult:
+        """Run fn() holding the lock of every device, or refuse at once. It never waits for
+        a lock, so it cannot deadlock."""
+        by_key = {d.id or d.name: d for d in devices}  # each lock once: they are not reentrant
+        locks = [self._lock(by_key[k]) for k in sorted(by_key)]
+        if any(lock.locked() for lock in locks):
             return ActionResult(ok=False, stages=[StageResult("lock", False, LOCKED)])
         # An unlocked asyncio.Lock with no waiters is acquired without yielding,
-        # so the check above and this acquire cannot interleave with another task.
-        async with lock:
+        # so the check above and these acquires cannot interleave with another task.
+        async with contextlib.AsyncExitStack() as held:
+            for lock in locks:
+                await held.enter_async_context(lock)
             return await fn()
 
     @staticmethod
@@ -185,9 +204,15 @@ class Actions:
             log.warning("probe of %s failed: %s", device.name, _err(e))
             return None
 
-    async def _wait_up(self, device: Device, deadline: float) -> tuple[bool, str]:
+    async def _wait_up(self, device: Device, deadline: float,
+                       others: list[Device] = ()) -> tuple[bool, str]:
         async def up() -> bool:
-            return await self._probe(device) is True  # unknown is not up
+            if await self._probe(device) is True:  # unknown is not up
+                return True
+            other = await self._running_sibling(device, others)
+            if other is not None:
+                raise _Abort(f"machine started {other.label} instead; switch to {device.label} from there")
+            return False
         return await self._poll(up, deadline, self.poll_interval)
 
     async def _wait_down(self, device: Device) -> tuple[bool, str]:
@@ -246,10 +271,18 @@ class Actions:
 
     # ---- wake ------------------------------------------------------------
 
-    async def wake(self, device: Device, progress: Progress | None = None) -> ActionResult:
-        return await self._locked(device, lambda: self._wake(device, progress))
+    async def wake(self, device: Device, progress: Progress | None = None,
+                   siblings: Iterable[Device] = ()) -> ActionResult:
+        """`siblings`: the other systems of a dual-boot machine. If one of them is running,
+        nothing is sent; if one of them starts instead, the wait ends."""
+        others = list(siblings)
+        return await self._locked([device], lambda: self._wake(device, others, progress))
 
-    async def _wake(self, device: Device, progress) -> ActionResult:
+    async def _running_sibling(self, device: Device, others: list[Device]) -> Device | None:
+        up = await answering(self.prober, [device, *others]) if others else []
+        return None if not up or up[0] is device else up[0]
+
+    async def _wake(self, device: Device, others: list[Device], progress) -> ActionResult:
         stages: list[StageResult] = []
         # One deadline for the whole wake, shared by every polled stage.
         deadline = self.clock() + self.settings.wake_timeout
@@ -257,6 +290,11 @@ class Actions:
         def done() -> ActionResult:
             return ActionResult(ok=all(s.ok for s in stages), stages=stages)
 
+        running = await self._running_sibling(device, others)
+        if running is not None:
+            self._emit(stages, progress, StageResult(
+                "sibling", False, f"machine is running {running.label}; switch instead"))
+            return done()
         if not device.mac:
             self._emit(stages, progress, StageResult("magic_packet", False, "no MAC address configured"))
             return done()
@@ -269,7 +307,7 @@ class Actions:
                                                         f"3 packets to {device.broadcast or '255.255.255.255'}")):
             return done()
 
-        ok, detail = await self._wait_up(device, deadline)
+        ok, detail = await self._wait_up(device, deadline, others)
         if not self._emit(stages, progress, StageResult("ping", ok, detail)):
             return done()
 
@@ -304,7 +342,7 @@ class Actions:
         mode = mode or device.shutdown_mode
         if mode not in VALID_SHUTDOWN_MODES:
             raise ValueError(f"invalid shutdown mode: {mode!r}")
-        return await self._locked(device, lambda: self._shutdown(device, mode, progress))
+        return await self._locked([device], lambda: self._shutdown(device, mode, progress))
 
     async def _shutdown(self, device: Device, mode: str, progress) -> ActionResult:
         stages: list[StageResult] = []
@@ -435,7 +473,7 @@ class Actions:
     # ---- reboot ----------------------------------------------------------
 
     async def reboot(self, device: Device, progress: Progress | None = None) -> ActionResult:
-        return await self._locked(device, lambda: self._reboot(device, progress))
+        return await self._locked([device], lambda: self._reboot(device, progress))
 
     async def _reboot(self, device: Device, progress) -> ActionResult:
         stages: list[StageResult] = []
@@ -445,8 +483,7 @@ class Actions:
 
         if not await self._precheck(device, stages, progress):
             return done()
-        ok, detail = await self._power_cmd(
-            device, "shutdown /r /t 0" if device.type == "windows" else "reboot")
+        ok, detail = await self._power_cmd(device, _restart_cmd(device))
         if not self._emit(stages, progress, StageResult("reboot", ok, detail)):
             return done()
         # Confirm the transition: sustained down first, then up again.
@@ -456,3 +493,113 @@ class Actions:
         ok, detail = await self._wait_up(device, self.clock() + self.settings.wake_timeout)
         self._emit(stages, progress, StageResult("up", ok, detail))
         return done()
+
+    # ---- OS switch ---------------------------------------------------------
+
+    async def switch_os(self, target: Device, siblings: Iterable[Device],
+                        progress: Progress | None = None) -> ActionResult:
+        """Restart a dual-boot machine into `target`. `siblings` are its other systems
+        (listing the target among them is harmless). Holds the locks of all of them."""
+        others = [d for d in siblings if (d.id or d.name) != (target.id or target.name)]
+        return await self._locked([target, *others], lambda: self._switch_os(target, others, progress))
+
+    async def _switch_os(self, target: Device, others: list[Device], progress) -> ActionResult:
+        stages: list[StageResult] = []
+
+        def emit(stage: str, ok: bool, detail: str = "") -> bool:
+            return self._emit(stages, progress, StageResult(stage, ok, detail))
+
+        def done() -> ActionResult:
+            return ActionResult(ok=all(s.ok for s in stages), stages=stages)
+
+        up = await answering(self.prober, [target, *others])
+        if len(up) > 1:  # e.g. both systems got the same address: we cannot tell them apart
+            emit("find", False, f"{' and '.join(d.label for d in up)} both answer, but only one can be "
+                                "running; give each its own address")
+            return done()
+        if not up:
+            emit("find", False, "machine is off; wake it first")
+            return done()
+        source = up[0]
+        if source is target:
+            emit("find", True, "already running")
+            return done()
+        emit("find", True, f"running {source.label}")
+
+        # Looked up before any guest is stopped: a wrong boot entry name must not cost uptime.
+        try:
+            ref = await bootswitch.find_entry(self._run_priv, source, target.boot_entry)
+        except (bootswitch.BootEntryError, *_TRANSIENT, *_PERMANENT) as e:
+            emit("boot_entry", False, str(e) or _err(e))
+            return done()
+        if source.type == "proxmox" and source.shutdown_mode == "graceful-proxmox":
+            try:
+                if not await self._stop_guests(source, stages, progress):
+                    return done()
+            except SudoRequired as e:
+                emit("guests", False, str(e))
+                return done()
+
+        # From here the next start may go to the target. Unless the restart was delivered,
+        # take that back on every way out, so a later normal restart is not redirected.
+        armed = True
+        try:
+            try:
+                await bootswitch.set_once(self._run_priv, source, ref)
+            except (bootswitch.BootEntryError, *_TRANSIENT, *_PERMANENT) as e:
+                emit("boot_entry", False, str(e) or _err(e))
+                return done()
+            emit("boot_entry", True, f"next start: {target.boot_entry}")
+
+            try:
+                ok, detail = await self._power_cmd(source, _restart_cmd(source))
+            except SudoRequired as e:
+                ok, detail = False, str(e)
+            except asyncio.CancelledError:
+                armed = False  # perhaps delivered: clearing now could start the wrong system
+                raise
+            armed = not ok
+            if not emit("restart", ok, detail):
+                return done()
+
+            ok, detail = await self._wait_left(source)
+            armed = not ok  # it never restarted
+            if not emit("leave", ok, detail):
+                return done()
+        finally:
+            if armed:
+                cleared = await bootswitch.clear(self._run_priv, source)
+                emit("clear_entry", cleared, "one-time boot entry cleared" if cleared else
+                     f"could not clear the one-time boot entry; the next restart may start {target.label}")
+
+        ok, detail = await self._wait_arrival(target, others)
+        emit("arrive", ok, detail)
+        return done()
+
+    async def _wait_left(self, source: Device) -> tuple[bool, str]:
+        timeout = self.settings.shutdown_timeout
+        deadline = self.clock() + timeout
+        misses = 0
+        while True:
+            misses = 0 if await answering(self.prober, [source]) else misses + 1
+            if misses >= SWITCH_PROBES:
+                return True, f"{source.label} stopped"
+            if self.clock() >= deadline:
+                return False, f"{source.label} still running after {timeout:g}s"
+            await self._nap(deadline, self.down_interval)
+
+    async def _wait_arrival(self, target: Device, others: list[Device]) -> tuple[bool, str]:
+        start = self.clock()
+        deadline = start + self.settings.wake_timeout
+        streak = {d.name: 0 for d in others}
+        while True:
+            up = {d.name for d in await answering(self.prober, [target, *others])}
+            if target.name in up:
+                return True, f"{target.label} is up"
+            for d in others:
+                streak[d.name] = streak[d.name] + 1 if d.name in up else 0
+                if streak[d.name] >= SWITCH_PROBES and self.clock() - start >= SWITCH_GRACE:
+                    return False, f"came back in {d.label} instead"
+            if self.clock() >= deadline:
+                return False, f"neither system answered within {self.settings.wake_timeout:g}s"
+            await self._nap(deadline, self.arrive_interval)

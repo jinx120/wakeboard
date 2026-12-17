@@ -1,5 +1,6 @@
 """SSH command runner with trust-on-first-use host keys and password enrollment."""
 import asyncio
+import base64
 import logging
 import os
 from dataclasses import dataclass
@@ -47,6 +48,12 @@ class RunResult:
     stdout: str
     stderr: str
     exit: int
+
+
+def powershell(script: str) -> str:
+    """Command line that runs a PowerShell script whatever the remote default shell is."""
+    enc = base64.b64encode(script.encode("utf-16-le")).decode()
+    return f"powershell -NoProfile -NonInteractive -EncodedCommand {enc}"
 
 
 def _entry(host: str, port: int) -> str:
