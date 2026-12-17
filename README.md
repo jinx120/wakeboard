@@ -189,9 +189,9 @@ Add one device per system, each with its own address, SSH user and type, and fil
 
 | Field | Meaning |
 |---|---|
-| Machine | The same name on every system of that computer, e.g. `desk`. This joins them on one card. |
-| System name | What to call this system, e.g. `Proxmox` or `Windows`. |
-| Boot entry | The exact description of the UEFI boot entry that starts this system. |
+| Machine name | The same name on every system of that computer, e.g. `desk`. This joins them on one card. |
+| Name of this system | What to call this system, e.g. `Proxmox` or `Windows`. |
+| Boot entry that starts this system | The exact description of the UEFI boot entry that starts this system. |
 
 List the boot entries with `efibootmgr` on Linux, or `bcdedit /enum firmware` in an
 administrator PowerShell on Windows. The description must match exactly one entry.
