@@ -43,23 +43,23 @@ Siblings = other devices with the same non-empty `machine`. A device is switchab
 ## Task 2: UI  [x when done]
 Server-rendered Jinja, htmx stays for simple swaps, one small vanilla `static/app.js`. Everything keeps working without JavaScript
 (forms POST, confirm pages).
-- [ ] POST actions over JS start a job and return at once (202 JSON job id). `GET /jobs/{id}` JSON, `GET /jobs` active+recent.
+- [x] POST actions over JS start a job and return at once (202 JSON job id). `GET /jobs/{id}` JSON, `GET /jobs` active+recent.
   Session + CSRF as everywhere. Without JS keep the blocking result page.
-- [ ] Every press answers at once: `<dialog>` bottom sheet on phones / centred popup on desktop. Destructive: states plainly what will
+- [x] Every press answers at once: `<dialog>` bottom sheet on phones / centred popup on desktop. Destructive: states plainly what will
   happen, one clear confirm button, Cancel focused. Then the same popup shows live steps in human words (map stage ids to sentences,
   raw detail under "Details"), elapsed time, end state, retry on failure. It can be dismissed; the job goes on, shown on the card,
   and a toast announces the end.
-- [ ] Cards: one per machine. Dual-boot cards merge siblings: the machine name, what is running now, and a segmented OS control
+- [x] Cards: one per machine. Dual-boot cards merge siblings: the machine name, what is running now, and a segmented OS control
   (e.g. Proxmox | Windows) with the running one marked; pressing the other opens the switch popup. Off: Wake is the primary button.
   Up: Shut down / Reboot behind a compact "Power" menu. No destructive button is ever the most prominent one. Show uptime/CPU temp/mem
   when known. Type icons are inline SVG symbols in the page.
-- [ ] Refresh: app.js polls the cards fragment every 5 s (2 s while a job runs, paused when the tab is hidden, at once on return); ETag/304;
+- [x] Refresh: app.js polls the cards fragment every 5 s (2 s while a job runs, paused when the tab is hidden, at once on return); ETag/304;
   swap only changed cards, never steal focus, close menus or move scroll. Show a quiet "Can't reach Wakeboard" bar when polling fails.
-- [ ] Bulk actions move into one "All machines" menu, out of the way. Device page: group into Status, Power, Setup (collapsed), History.
+- [x] Bulk actions move into one "All machines" menu, out of the way. Device page: group into Status, Power, Setup (collapsed), History.
   Form: required fields first, then Dual boot and Advanced sections, with short help. Style the login, settings, audit and error pages the same.
-- [ ] Look: own identity, light + dark via prefers-color-scheme, system fonts, CSS variables, 44 px touch targets, visible focus,
+- [x] Look: own identity, light + dark via prefers-color-scheme, system fonts, CSS variables, 44 px touch targets, visible focus,
   prefers-reduced-motion, AA contrast, 320 px width works. PWA: manifest + icons so it installs on a phone (respect base path).
-- [ ] basepath: app.js reads the prefix from a `data-base` attribute on <body>. Manifest start_url/scope relative.
+- [x] basepath: app.js reads the prefix from a `data-base` attribute on <body>. Manifest start_url/scope relative.
 
 ## Task 3: verify, document, ship
 - [ ] Full pytest; browser check at 390 px and 1280 px, light and dark, with and without base path, against a fake backend.
