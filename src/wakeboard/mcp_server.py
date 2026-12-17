@@ -34,6 +34,10 @@ Confirm = Annotated[StrictBool, Field(
     description="Must be the JSON boolean true to act on a group, 'all', or a self device. "
                 "Only set it after the human has explicitly agreed.")]
 
+SwitchConfirm = Annotated[StrictBool, Field(
+    description="Must be the JSON boolean true to restart the machine. "
+                "Only set it after the human has explicitly agreed.")]
+
 _SAFETY = (
     "Safety rules: when the target is a group or 'all', this refuses unless confirm=true; "
     "the refusal lists the affected devices. Before re-sending with confirm=true, show the "
@@ -43,10 +47,18 @@ _SAFETY = (
     "and will take Wakeboard itself offline, so ask the human first."
 )
 
+_SWITCH_SAFETY = (
+    "Safety rules: this always refuses unless confirm=true; the refusal names the system that "
+    "would be stopped and the one that would be started. Before re-sending with confirm=true, "
+    "show the human that text and ask them to confirm; never set confirm=true on your own. "
+    "If the machine is a self device (the one Wakeboard runs on, or the host it runs inside), "
+    "switching takes Wakeboard itself offline."
+)
+
 INSTRUCTIONS = (
     "Wakeboard controls power for homelab machines: list them, check status, wake (Wake-on-LAN), "
-    "shut down and reboot them, check Wake-on-LAN readiness, and run commands on devices that "
-    "allow it. " + _SAFETY
+    "shut down and reboot them, switch the running OS of dual-boot machines, check Wake-on-LAN readiness, and run commands on devices that "
+    "allow it. " + _SAFETY + " switch_os always needs confirm=true, under the same rules."
 )
 
 _UNAUTHORIZED_BODY = {"detail": "unauthorized"}
@@ -121,7 +133,9 @@ def build_server(service: Service) -> MCPServer:
 
     @mcp.tool(structured_output=False, description=(
         "List every configured device with its host, MAC, groups, type, whether it allows "
-        "run_command, whether it is a self device, and its last known up/down state."))
+        "run_command, whether it is a self device, and its last known up/down state. On dual-boot "
+        "machines each system is its own device: 'siblings' lists the others, and 'switchable' "
+        "says whether switch_os can start this one."))
     async def list_devices() -> str:
         return await _call(service.list_devices())
 
@@ -149,6 +163,14 @@ def build_server(service: Service) -> MCPServer:
     @mcp.tool(structured_output=False, description="Reboot a device, group, or 'all'. " + _SAFETY)
     async def reboot(target: Target, confirm: Confirm = False) -> str:
         return await _call(service.reboot(target, caller=CALLER, confirm=confirm))
+
+    @mcp.tool(structured_output=False, description=(
+        "Restart a dual-boot machine into another operating system. target is the device that "
+        "describes the system to start (see 'switchable' in list_devices); the machine must be "
+        "running one of its other systems. Waits until the new system answers, usually one to "
+        "three minutes. Groups and 'all' are not accepted. " + _SWITCH_SAFETY))
+    async def switch_os(target: DeviceName, confirm: SwitchConfirm = False) -> str:
+        return await _call(service.switch_os(target, caller=CALLER, confirm=confirm))
 
     @mcp.tool(structured_output=False, description=(
         "Check over SSH whether Wake-on-LAN is enabled and persistent on a device, group, or "

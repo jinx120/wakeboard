@@ -24,7 +24,7 @@ from test_service import FakeActions, FakeProber, FakeRunner
 INFO = Info(uptime_s=42, load1=0.1, mem_used_pct=5.0, disk_root_pct=7.0, cpu_temp_c=40.0,
             kernel="6.8", pve_version="8.2", vms_running=1, cts_running=0, fetched_at=1.0)
 
-TOOLS = {"list_devices", "device_status", "wake", "shutdown", "reboot", "wake_check", "run_command"}
+TOOLS = {"list_devices", "device_status", "wake", "shutdown", "reboot", "switch_os", "wake_check", "run_command"}
 BASE = "http://wakeboard.lan:8080"
 
 
@@ -303,3 +303,19 @@ async def test_create_app_mounts_mcp_with_lifespan(tmp_path):
         async with _http(app, {"Authorization": f"Bearer {token}"}) as http:
             async with Client(streamable_http_client(f"{BASE}/mcp", http_client=http)) as c:
                 assert {t.name for t in (await c.list_tools()).tools} == TOOLS
+
+
+async def test_switch_os_tool(env):
+    for name, label in (("lin", "Example Linux"), ("win", "Windows")):
+        env["svc"].repo.add(Device(name=name, host="192.0.2.1" if name == "lin" else "192.0.2.2",
+                                   machine="desk", os_label=label, boot_entry=f"example {name}"))
+    async with mcp_client(env) as c:
+        r = await c.call_tool("switch_os", {"target": "win"})
+        assert r.is_error and "confirm=true" in text(r) and "Windows" in text(r)
+        r = await c.call_tool("switch_os", {"target": "win", "confirm": "true"})
+        assert r.is_error and env["actions"].calls == []
+        r = await c.call_tool("switch_os", {"target": "win", "confirm": True})
+        assert not r.is_error and json.loads(text(r))["win"]["ok"] is True
+        tool = next(t for t in (await c.list_tools()).tools if t.name == "switch_os")
+        assert "never set confirm=true on your own" in tool.description
+    assert env["actions"].calls == [("switch_os", "win", {"siblings": ["lin"]})]

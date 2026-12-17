@@ -224,3 +224,38 @@ def test_api_audit_unavailable_returns_503(env):
     r = c.post("/api/v1/reboot", json={"target": "pve1"}, headers=H(t))
     assert r.status_code == 503
     assert env["actions"].calls == []
+
+
+def _add_dual_boot(repo):
+    repo.add(Device(name="lin", host="192.0.2.1", machine="desk", os_label="Example Linux", boot_entry="example os"))
+    repo.add(Device(name="win", host="192.0.2.2", machine="desk", os_label="Windows", boot_entry="Example Windows"))
+
+
+def test_api_switch_os(env):
+    c, t = env["client"], env["token"]
+    _add_dual_boot(env["repo"])
+    url = "/api/v1/switch_os"
+    assert c.post(url, json={"target": "win"}).status_code == 401
+    r = c.post(url, json={"target": "win"}, headers=H(t))
+    assert r.status_code == 409 and "Windows" in r.json()["detail"]
+    assert c.post(url, json={"target": "win", "confirm": "true"}, headers=H(t)).status_code == 422
+    assert c.post(url, json={"target": "pve1", "confirm": True}, headers=H(t)).status_code == 422
+    assert env["actions"].calls == []
+    r = c.post(url, json={"target": "win", "confirm": True}, headers=H(t))
+    assert r.status_code == 200 and r.json()["win"]["ok"] is True
+    assert env["actions"].calls == [("switch_os", "win", {"siblings": ["lin"]})]
+
+
+def test_create_app_closes_jobs_on_shutdown(tmp_path):
+    import asyncio
+    from wakeboard import main
+    app = main.create_app(Settings(data_dir=tmp_path, poll_interval=3600), prober=FakeProber())
+
+    async def hang(progress):
+        await asyncio.Event().wait()
+
+    async def go():
+        async with app.router.lifespan_context(app):
+            return app.state.jobs.start("wake", "a", "Wake a", ["a"], hang)
+    job = asyncio.run(go())
+    assert "interrupted" in app.state.jobs.get(job.id)["error"]

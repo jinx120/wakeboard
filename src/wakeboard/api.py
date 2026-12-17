@@ -88,6 +88,10 @@ def build_api_router(service: Service, auth) -> APIRouter:
     async def reboot(body: RebootBody):
         return await _call(service.reboot(body.target, caller=CALLER, confirm=body.confirm))
 
+    @r.post("/switch_os")
+    async def switch_os(body: RebootBody):
+        return await _call(service.switch_os(body.target, caller=CALLER, confirm=body.confirm))
+
     @r.post("/wake_check")
     async def wake_check(body: TargetBody):
         return await _call(service.wake_check(body.target, caller=CALLER))
