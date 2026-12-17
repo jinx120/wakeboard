@@ -22,6 +22,8 @@ class BasePathMiddleware:
         if scope["type"] != "http" or not self.prefix:
             return await self.app(scope, receive, send)
         # Tolerate callers that do not strip the prefix.
+        # Pages read the prefix from here (data-base), so it can never disagree with ours.
+        scope = dict(scope, wakeboard_base=self.prefix)
         path = scope["path"]
         if path == self.prefix or path.startswith(self.prefix + "/"):
             scope = dict(scope, path=path[len(self.prefix):] or "/")

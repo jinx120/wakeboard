@@ -1,0 +1,9 @@
+<ol class="log">
+{% for row in rows %}
+  <li>
+    <time datetime="{{ row.ts }}">{{ row.ts[:16]|replace("T", " ") }}</time>
+    <p><strong>{{ row.action|replace("_", " ") }}</strong>{% if show_target %} <span>{{ row.target }}</span>{% endif %} <span class="by">via {{ row.caller }}</span></p>
+    <p class="res">{{ row.result }}</p>
+  </li>
+{% endfor %}
+</ol>

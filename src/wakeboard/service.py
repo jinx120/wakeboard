@@ -390,7 +390,7 @@ class Service:
         if bulk:
             excluded = sorted(d.name for d in devices if d.name in selfs)
             devices = [d for d in devices if d.name not in selfs]
-            idle = await self._idle_siblings(devices) if destructive else set()
+            idle = await self.idle_siblings(devices) if destructive else set()
             devices = [d for d in devices if d.name not in idle]
             if not devices:
                 self._audit(caller, target, action, "refused: no eligible devices")
@@ -419,7 +419,7 @@ class Service:
                     raise SelfTargetRefused(_self_warning(d.name))
         return devices
 
-    async def _idle_siblings(self, devices: list[Device]) -> set[str]:
+    async def idle_siblings(self, devices: list[Device]) -> set[str]:
         """Names of the systems that are not running on a dual-boot machine that is up."""
         machines = {d.machine for d in devices if d.machine}
         if not machines:

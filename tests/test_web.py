@@ -1,5 +1,8 @@
 """Web UI over a real Service + AuthStore + tmp sqlite, with fake actions/runner/prober."""
+import asyncio
+import json
 import re
+import time
 
 import pytest
 from fastapi import FastAPI
@@ -159,8 +162,8 @@ def test_login_sets_cookie_and_dashboard_renders_devices(env):
     for name in ("pve1", "pve2", "pi"):
         assert name in page.text
     assert 'name="viewport"' in page.text
-    assert 'hx-get="/partials/cards"' in page.text and "every 5s" in page.text
-    assert "self" in c.get("/partials/cards").text.lower()   # self badge
+    assert 'data-poll="/partials/cards"' in page.text      # app.js refreshes the cards
+    assert "Hosts Wakeboard" in c.get("/partials/cards").text   # self badge
     # next/redirect params are ignored: never an open redirect
     c.cookies.clear()
     page = c.get("/login")
@@ -261,7 +264,7 @@ def test_security_headers_and_no_external_assets(authed):
         assert "http://" not in r.text and "https://" not in r.text, path
         assert not re.search(r"\son[a-z]+\s*=", r.text), path     # no inline handlers
         assert "<script>" not in r.text and " style=" not in r.text, path
-        assert '<script src="/static/htmx.min.js"' in r.text
+        assert '<script src="/static/htmx.min.js"' in r.text and '<script src="/static/app.js?v=' in r.text
         assert "includeIndicatorStyles" in r.text
 
 
@@ -345,36 +348,58 @@ def test_unknown_device_is_404(authed):
 
 def test_device_detail_info_and_unavailable(authed):
     c = authed["client"]
+    # the page itself does not wait for the machine; htmx loads the live part, and without
+    # JavaScript a link asks for it
     r = c.get("/devices/pve1")
-    assert r.status_code == 200 and "8.2" in r.text and "1d 1h" in r.text
+    assert r.status_code == 200 and "8.2" not in r.text
+    assert 'hx-get="/devices/pve1/status"' in r.text and '<noscript><p><a href="/devices/pve1?live=1">' in r.text
+    for url in ("/devices/pve1/status", "/devices/pve1?live=1"):
+        r = c.get(url)
+        assert r.status_code == 200 and "8.2" in r.text and "1d 1h" in r.text, url
 
     async def broken(runner, d):
         raise RuntimeError("ssh exploded")
     authed["svc"].info_cache = type(authed["svc"].info_cache)()
     authed["svc"]._collect_info = broken
-    r = c.get("/devices/pve2")
-    assert r.status_code == 200 and "unavailable:" in r.text
+    for url in ("/devices/pve2/status", "/devices/pve2?live=1"):
+        r = c.get(url)
+        assert r.status_code == 200 and "unavailable:" in r.text, url
 
 
 # ---- actions -------------------------------------------------------------------------
 
-def test_shutdown_button_has_confirm_attr(authed):
+CONFIRMED = ("shutdown", "reboot", "switch-os", "wake-test", "enable-wol", "delete", "ack-host-key")
+
+
+def test_no_page_posts_a_destructive_action_without_asking(authed):
+    """Destructive controls are links to the confirm page (app.js turns them into a popup).
+    Only the confirm page itself has a form that carries confirm=1."""
     c = authed["client"]
-    for path in ("/", "/devices/pve1", "/confirm/shutdown?target=all", "/confirm/reboot?target=pi"):
+    authed["svc"].state.update(pve1=True, pve2=True, pi=True)
+    for path in ("/", "/partials/cards", "/devices/pve1", "/devices/pi"):
         html = c.get(path).text
-        buttons = re.findall(r"<button[^>]*>\s*[^<]*(?:Shutdown|Shut down|Reboot|Wake test|Run wake test)",
-                             html, re.I)
-        assert buttons, path
-        for b in buttons:
-            assert "hx-confirm=" in b, (path, b)
-    # the self device never gets a direct shutdown button: it links to the confirm page
+        links = re.findall(r'<a [^>]*href="/confirm/(?:shutdown|reboot)\?target=[^>]*>', html)
+        assert links and all(" data-ask" in a for a in links), path
+        assert 'name="confirm"' not in html, path
+        for form in re.findall(r"<form[^>]*>", html):
+            action = re.search(r'action="([^"]*)"', form)[1].rsplit("/", 1)[-1]
+            assert action not in CONFIRMED or "data-ask-form" in form, (path, form)
     cards = c.get("/partials/cards").text
     assert "/confirm/shutdown?target=pi" in cards and "/confirm/reboot?target=pi" in cards
-    assert 'hx-post="/devices/pi/shutdown"' not in cards
+    assert 'action="/devices/pi/shutdown"' not in cards
+
+
+@pytest.mark.parametrize("action", CONFIRMED)
+def test_every_caller_must_confirm(authed, action):
+    for headers in ({"HX-Request": "true"}, {"Accept": "application/json"}):
+        r = post(authed, f"/devices/pve1/{action}", headers=headers, follow_redirects=False)
+        assert r.status_code == 409, headers
+    assert authed["actions"].calls == [] and authed["runner"].acked == [] and authed["runner"].calls == []
+    assert authed["repo"].get("pve1") is not None and authed["svc"].jobs.list() == []
 
 
 def test_single_shutdown_calls_service_as_ui(authed):
-    r = post(authed, "/devices/pve1/shutdown", headers={"HX-Request": "true"})
+    r = post(authed, "/devices/pve1/shutdown", {"confirm": "1"}, headers={"HX-Request": "true"})
     assert r.status_code == 200 and "shutdown done" in r.text
     assert authed["actions"].calls == [("shutdown", "pve1", {"mode": None})]
     assert {row["caller"] for row in authed["audit"].list()} == {"ui"}
@@ -599,18 +624,6 @@ def test_group_confirm_excludes_only_group_members(authed):
     assert sorted(x.strip() for x in m.group(1).split(",")) == ["labhost", "pi"]
 
 
-def test_destructive_buttons_guard_double_submit(authed):
-    c = authed["client"]
-    for path in ("/", "/devices/pve1", "/confirm/shutdown?target=all", "/confirm/reboot?target=pi",
-                 "/confirm/delete?target=pve1"):
-        html = c.get(path).text
-        buttons = re.findall(r"<button[^>]*hx-confirm=[^>]*>", html)
-        assert buttons, path
-        for b in buttons:
-            assert 'hx-disabled-elt="this"' in b, (path, b)
-            assert 'hx-sync="this:drop"' in b, (path, b)
-
-
 def test_non_ascii_csrf_token_is_403_not_500(authed):
     c = authed["client"]
     r = c.post("/devices/pve1/wake", data={"csrf": "caf\u00e9-\u2603"})
@@ -655,7 +668,7 @@ def test_enable_wol_csrf_missing_is_403(authed):
 def test_enable_wol_device_page_has_form(authed):
     page = authed["client"].get("/devices/pve1").text
     assert 'action="/devices/pve1/enable-wol"' in page and 'name="preset"' in page
-    assert 'value="systemd-unit"' in page and "Enable WoL (persistent)" in page
+    assert 'value="systemd-unit"' in page and "Turn on Wake-on-LAN" in page
 
 
 def test_enable_wol_no_js_goes_through_confirm_page(authed):
@@ -744,3 +757,205 @@ def test_dual_boot_fields_saved_validated_and_never_wiped(authed):
     blank = dict.fromkeys(dual, "")
     assert post(authed, "/devices/pve2/edit", {**base, **blank}, follow_redirects=False).status_code == 303
     assert stored() == blank           # an emptied field is cleared
+
+
+# ---- jobs, popup data and polling ------------------------------------------------------
+
+JSON = {"Accept": "application/json"}
+
+
+@pytest.fixture
+def live(authed):
+    """The same app with one event loop for all requests, so background jobs run."""
+    with authed["client"]:
+        yield authed
+
+
+def finished(env, job_id):
+    for _ in range(200):
+        job = env["client"].get(f"/jobs/{job_id}").json()
+        if job["state"] != "running":
+            return job
+        time.sleep(0.01)
+    raise AssertionError("job did not finish")
+
+
+def dual(env, up=("desk-a",), **kw):
+    """Make pve2 half of a dual-boot machine: desk-a (Proxmox) and desk-b (Windows)."""
+    repo = env["repo"]
+    repo.remove("pve2")
+    repo.add(Device(name="desk-a", host="192.0.2.1", type="proxmox", machine="desk", os_label="Proxmox",
+                    boot_entry="proxmox", groups=["lab"], mac="aa:bb:cc:00:00:02"))
+    repo.add(Device(name="desk-b", host="192.0.2.2", type="windows", machine="desk", os_label="Windows",
+                    boot_entry="win", groups=["lab"], mac="aa:bb:cc:00:00:02", **kw))
+    for n in ("desk-a", "desk-b"):
+        env["svc"].state[n] = n in up
+
+    class Prober:
+        async def is_up(self, d):
+            return d.name in up or not d.machine
+    env["svc"].prober = Prober()
+
+
+def test_jobs_need_a_session_and_never_redirect_json(env):
+    c = env["client"]
+    for path in ("/jobs", "/jobs/x", "/devices/pve1/card", "/devices/pve1/status"):
+        r = c.get(path, follow_redirects=False)
+        assert r.status_code == 303 and r.headers["location"] == "/login", path
+        r = c.get(path, headers=JSON, follow_redirects=False)
+        assert r.status_code == 401 and "pve1" not in r.text, path
+    assert c.post("/devices/pve1/wake", headers=JSON).status_code == 401
+
+
+def test_json_post_needs_csrf(authed):
+    for headers in (JSON, {**JSON, "X-CSRF-Token": "wrong"}):
+        r = authed["client"].post("/devices/pve1/wake", headers=headers)
+        assert r.status_code == 403 and "error" in r.json()
+    assert authed["actions"].calls == [] and authed["svc"].jobs.list() == []
+
+
+def test_action_over_js_returns_202_and_the_job_can_be_followed(live):
+    r = post(live, "/devices/pve1/shutdown", {"confirm": "1"}, headers=JSON)
+    assert r.status_code == 202 and r.headers["cache-control"] == "no-store"
+    job = r.json()
+    assert (job["kind"], job["target"], job["devices"]) == ("shutdown", "pve1", ["pve1"])
+    assert job["view"]["title"] in ("Shutting down pve1", "pve1 is off")
+    done = finished(live, job["id"])
+    assert done["state"] == "ok" and done["view"]["title"] == "pve1 is off" and done["view"]["state"] == "ok"
+    assert [j["id"] for j in live["client"].get("/jobs").json()["jobs"]] == [job["id"]]
+    assert live["actions"].calls == [("shutdown", "pve1", {"mode": None})]
+    r = live["client"].get("/jobs/nope")
+    assert r.status_code == 404 and "error" in r.json()
+
+
+def test_every_job_action_and_bulk(live):
+    _fake_enable(live)
+    for path, data, kind in (("/devices/pve1/wake", {}, "wake"), ("/devices/pve1/wol-check", {}, "wake_check"),
+                             ("/devices/pve1/enable-wol", {"preset": "ifupdown"}, "enable_wol"),
+                             ("/devices/pve1/reboot", {}, "reboot"), ("/devices/pve1/wake-test", {}, "wake_test"),
+                             ("/bulk/wake", {"target": "lab"}, "wake"),
+                             ("/bulk/shutdown", {"target": "all"}, "shutdown")):
+        r = post(live, path, {"confirm": "1", **data}, headers=JSON)
+        assert r.status_code == 202 and r.json()["kind"] == kind, path
+        finished(live, r.json()["id"])
+    assert sorted(n for a, n, _ in live["actions"].calls[-2:]) == ["pve1", "pve2"]      # never pi
+
+
+def test_json_errors_are_readable(live):
+    assert post(live, "/devices/nope/wake", headers=JSON).json() == {"error": "No such device."}
+    r = post(live, "/bulk/wake", {"target": "nope"}, headers=JSON)
+    assert r.status_code == 404 and r.json()["error"] == "No such device or group."
+    r = post(live, "/devices/pve1/enable-wol", {"confirm": "1", "preset": "x; y"}, headers=JSON)
+    assert r.status_code == 400
+    r = post(live, "/devices/pve1/switch-os", {"confirm": "1"}, headers=JSON)
+    assert r.status_code == 400 and "dual-boot" in r.json()["error"]
+
+    def boom(*a):
+        raise RuntimeError("database is locked")
+    live["audit"].record = boom
+    r = post(live, "/devices/pve1/shutdown", {"confirm": "1"}, headers=JSON)
+    assert r.status_code == 503 and "database" not in r.text and live["actions"].calls == []
+
+
+def test_self_device_popup_warns_and_needs_confirm(authed):
+    ask = authed["client"].get("/confirm/shutdown?target=pi", headers=JSON).json()
+    assert "cannot wake its own host" in ask["warn"]
+    r = post(authed, "/devices/pi/shutdown", headers=JSON)
+    assert r.status_code == 409 and "WARNING" in r.json()["error"] and authed["actions"].calls == []
+
+
+def test_delete_and_ack_over_js(authed):
+    r = post(authed, "/devices/pve1/ack-host-key", {"confirm": "1"}, headers=JSON)
+    assert r.status_code == 200 and r.json()["message"] and authed["runner"].acked == ["pve1"]
+    r = post(authed, "/devices/pve1/delete", {"confirm": "1"}, headers=JSON)
+    assert r.json()["goto"] == "" and authed["repo"].get("pve1") is None
+
+
+def test_dual_boot_card_merges_systems_and_switches(live):
+    dual(live)
+    c = live["client"]
+    html = c.get("/partials/cards").text
+    assert html.count("<article") == 3 and html.count('data-key="desk"') == 1
+    assert "Running Proxmox" in html
+    assert "/confirm/switch-os?target=desk-b" in html and "/confirm/switch-os?target=desk-a" not in html
+    ask = c.get("/confirm/switch-os?target=desk-b", headers=JSON).json()
+    assert ask["title"] == "Restart into Windows?" and ask["body"][0].startswith("Proxmox will shut down, along with")
+    r = post(live, "/" + ask["post"], {"confirm": "1", **ask["fields"]}, headers=JSON)
+    assert r.status_code == 202
+    done = finished(live, r.json()["id"])
+    assert live["actions"].calls[-1][:2] == ("switch_os", "desk-b")
+    assert done["view"]["state"] == "ok"
+
+
+def test_switch_os_without_js(authed):
+    dual(authed)
+    c = authed["client"]
+    r = post(authed, "/devices/desk-b/switch-os", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/confirm/switch-os?target=desk-b"
+    page = c.get(r.headers["location"]).text
+    assert "Restart into Windows?" in page and 'action="/devices/desk-b/switch-os"' in page
+    assert authed["actions"].calls == []
+    r = post(authed, "/devices/desk-b/switch-os", {"confirm": "1"})
+    assert r.status_code == 200 and "switch_os done" in r.text
+    assert c.get("/confirm/switch-os?target=pve1").status_code == 400
+
+
+def test_bulk_confirm_skips_the_system_that_is_not_running(authed):
+    dual(authed)
+    ask = authed["client"].get("/confirm/shutdown?target=all", headers=JSON).json()
+    lists = {x["head"].split()[0]: x["names"] for x in ask["lists"]}
+    assert lists == {"Affected": ["desk (Proxmox)", "pve1"], "Excluded": ["pi"], "Skipped": ["desk (Windows)"]}
+    assert ask["yes"] == "Shut down 2 machines"
+    page = authed["client"].get("/confirm/shutdown?target=all").text
+    assert "another system: desk (Windows)." in page
+    post(authed, "/bulk/shutdown", {"target": "all", "confirm": "1"})
+    assert sorted(n for _, n, _ in authed["actions"].calls) == ["desk-a", "pve1"]       # what the page said
+
+
+def test_cards_etag(authed):
+    c = authed["client"]
+    r = c.get("/partials/cards")
+    tag = r.headers["etag"]
+    r = c.get("/partials/cards", headers={"If-None-Match": tag})
+    assert r.status_code == 304 and r.text == "" and r.headers["etag"] == tag
+    authed["svc"].state["pve1"] = False
+    r = c.get("/partials/cards", headers={"If-None-Match": tag})
+    assert r.status_code == 200 and r.headers["etag"] != tag
+    tag = r.headers["etag"]
+    login(c)                                    # a new session has another CSRF token in the page
+    c.cookies.clear()
+    assert login(c).status_code == 303
+    assert c.get("/partials/cards", headers={"If-None-Match": tag}).status_code == 200
+
+
+def test_running_job_is_on_the_card(live):
+    gate = asyncio.Event()
+
+    async def slow(device, mode=None, progress=None):
+        await gate.wait()
+    live["actions"].shutdown = slow
+    job = post(live, "/devices/pve1/shutdown", {"confirm": "1"}, headers=JSON).json()
+    html = live["client"].get("/partials/cards").text
+    assert f'data-job="{job["id"]}" data-state="running"' in html and "Shutting down" in html
+
+
+def test_hostile_text_stays_text_in_the_popup_data(authed):
+    d = authed["repo"].get("pve2")
+    d.machine, d.os_label = "desk", "</a><script>'\">"
+    authed["repo"].update(d)
+    authed["repo"].add(Device(name="other", host="192.0.2.9", machine="desk", boot_entry="x"))
+    html = authed["client"].get("/").text
+    assert "</a><script>" not in html
+    for raw in re.findall(r"data-ask='([^']*)'", html):
+        assert "<" not in raw and json.loads(raw)["title"]
+
+
+def test_static_app_files(env):
+    c = env["client"]
+    manifest = c.get("/static/manifest.webmanifest").json()
+    assert manifest["start_url"] == manifest["scope"] == "../"        # works under any base path
+    for i in manifest["icons"]:
+        r = c.get("/static/" + i["src"])
+        assert r.status_code == 200 and r.content[:4] == b"\x89PNG"
+    js = c.get("/static/app.js").text
+    assert js.count("innerHTML") == 1                                  # the server-rendered fragment only

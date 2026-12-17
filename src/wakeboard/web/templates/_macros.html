@@ -1,0 +1,50 @@
+{% macro icon(name) %}<svg class="icon" aria-hidden="true"><use href="#i-{{ name }}"></use></svg>{% endmacro %}
+
+{% macro type_icon(type) %}{{ icon(type if type in ("proxmox", "windows") else "linux") }}{% endmacro %}
+
+{# A control that asks first: app.js opens the popup from data-ask; without it this is a link to the confirm page. #}
+{% macro ask_link(ask, text, cls="btn") %}<a class="{{ cls }}" href="/confirm/{{ ask.action }}?target={{ ask.target|q }}" data-ask='{{ ask|tojson }}'>{{ text }}</a>{% endmacro %}
+
+{% macro lamp(state) %}<span class="lamp {{ state }}" aria-hidden="true"></span>{% endmacro %}
+
+{# The operating systems of one machine: the raised key is the one that runs. #}
+{% macro segments(c) %}
+<div class="seg n{{ c.systems|length }}{{ ' moving' if c.moving }}" role="group" aria-label="Operating system of {{ c.title }}"
+     data-on="{{ c.on_index if c.on_index is not none else 'none' }}">
+  <span class="thumb" aria-hidden="true"></span>
+  {% for s in c.systems %}
+  {% if s.on or s.going or c.moving %}
+  <span class="key{{ ' on' if s.on and not c.moving }}{{ ' going' if s.going }}"{% if s.on and not c.moving %} aria-current="true"{% endif %}>{{ type_icon(s.type) }}<span>{{ s.label }}</span>{% if s.on and not c.moving %}<span class="sr">, running now</span>{% endif %}</span>
+  {% elif s.switchable %}
+  <a class="key" href="/confirm/switch-os?target={{ s.name|q }}" data-ask='{{ s.ask|tojson }}'><span class="sr">Switch to </span>{{ type_icon(s.type) }}<span>{{ s.label }}</span></a>
+  {% else %}
+  <span class="key off">{{ type_icon(s.type) }}<span>{{ s.label }}</span><span class="sr">, cannot be started from here yet</span></span>
+  {% endif %}
+  {% endfor %}
+</div>
+{% endmacro %}
+
+{% macro wake_button(c, csrf, cls="btn go") %}
+<form method="post" action="/devices/{{ c.wake.name|q }}/wake" data-run data-title="Waking {{ c.title }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit" class="{{ cls }}">Wake<span class="sr"> {{ c.title }}</span></button>
+</form>
+{% endmacro %}
+
+{% macro power_menu(c) %}
+<details class="menu">
+  <summary class="btn">{{ icon("mark") }}Power<span class="sr"> options for {{ c.title }}</span></summary>
+  <div class="pop">
+    {% for p in c.power %}{{ ask_link(p.ask, p.text, "item" ~ (" stop" if p.action == "shutdown" else "")) }}{% endfor %}
+  </div>
+</details>
+{% endmacro %}
+
+{% macro job_row(c) %}
+{% if c.job %}
+<button type="button" class="jobrow {{ c.job.state }}" data-job="{{ c.job.id }}" data-state="{{ c.job.state }}">
+  {% if c.job.state == "running" %}<span class="spin" aria-hidden="true"></span>{% else %}{{ icon("warn") }}{% endif %}
+  <span class="jobtext">{{ c.job.text }}</span><span class="more">{{ "Show" if c.job.state == "running" else "Details" }}</span>
+</button>
+{% endif %}
+{% endmacro %}

@@ -1,0 +1,20 @@
+<div id="status"{% if not live %} hx-get="/devices/{{ d.name|q }}/status" hx-trigger="load" hx-swap="outerHTML"{% endif %}>
+{% if live and info %}
+<dl class="facts">
+  {% if info.hostname %}<div><dt>Hostname</dt><dd>{{ info.hostname }}</dd></div>{% else %}
+  <div><dt>Uptime</dt><dd>{{ info.uptime_s|uptime }}</dd></div>
+  {% if info.cpu_temp_c is not none %}<div><dt>CPU temperature</dt><dd>{{ "%.0f"|format(info.cpu_temp_c) }} °C</dd></div>{% endif %}
+  <div><dt>Memory used</dt><dd>{{ "%.0f"|format(info.mem_used_pct or 0) }}%</dd></div>
+  <div><dt>Disk used</dt><dd>{{ "%.0f"|format(info.disk_root_pct or 0) }}%</dd></div>
+  <div><dt>Load</dt><dd>{{ info.load1 }}</dd></div>
+  {% if info.pve_version %}<div><dt>Proxmox</dt><dd>{{ info.pve_version }}</dd></div>
+  <div><dt>Running guests</dt><dd>{{ info.vms_running }} VMs, {{ info.cts_running }} containers</dd></div>{% endif %}
+  <div><dt>Kernel</dt><dd>{{ info.kernel }}</dd></div>{% endif %}
+</dl>
+{% elif live %}
+<p class="hint">{% if dev_status == "down" %}No live numbers: the machine is off.{% else %}Live numbers unavailable: {{ info_error }}{% endif %}</p>
+{% else %}
+<p class="hint loading">Asking the machine for live numbers</p>
+<noscript><p><a href="/devices/{{ d.name|q }}?live=1">Load live numbers</a></p></noscript>
+{% endif %}
+</div>

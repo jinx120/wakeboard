@@ -1,6 +1,8 @@
 {% extends "base.html" %}
-{% block title %}{{ title }}{% endblock %}
+{% block title %}{{ title|capitalize }}{% endblock %}
 {% block content %}
+<div class="narrow panel">
 {% include "_result.html" %}
-<p><a href="/">Back to devices</a></p>
+<p><a class="btn" href="/">Back to machines</a></p>
+</div>
 {% endblock %}

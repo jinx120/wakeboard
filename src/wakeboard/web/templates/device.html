@@ -1,136 +1,105 @@
 {% extends "base.html" %}
+{% import "_macros.html" as m %}
 {% set p = "/devices/" ~ d.name|q %}
 {% block title %}{{ d.name }}{% endblock %}
 {% block content %}
-<h1>{{ d.name }} <span class="badge {{ dev_status }}">{{ dev_status }}</span>
-  {% if is_self %}<span class="badge warn">self: hosts Wakeboard</span>{% endif %}</h1>
-{% if is_self %}
-<p class="msg warn">This is the machine Wakeboard runs on (or hosts it). Shutting it down takes
-  Wakeboard offline, and Wakeboard cannot wake its own host.</p>
+<div class="narrow">
+<p class="back"><a href="/">{{ m.icon("next") }}Machines</a></p>
+<div class="pagehead">
+  <h1>{{ card.title }}</h1>
+  <a class="btn quiet" href="{{ p }}/edit">Edit</a>
+</div>
+{% if others %}
+<nav class="tabs" aria-label="Systems of {{ card.title }}">
+  {% for x in card.systems %}<a href="/devices/{{ x.name|q }}"{% if x.name == d.name %} aria-current="page"{% endif %}>{{ x.label }}</a>{% endfor %}
+</nav>
 {% endif %}
 
-<section class="card">
-  <h2>Actions</h2>
-  <div class="row">
-    <form method="post" action="{{ p }}/wake" class="inline">
-      <input type="hidden" name="csrf" value="{{ csrf }}">
-      <button type="submit" hx-post="{{ p }}/wake" hx-target="#result">Wake</button>
-    </form>
-    {% if is_self %}
-    <a class="btn danger" href="/confirm/shutdown?target={{ d.name|q }}">Shutdown...</a>
-    <a class="btn danger" href="/confirm/reboot?target={{ d.name|q }}">Reboot...</a>
-    {% else %}
-    <form method="post" action="{{ p }}/shutdown" class="inline">
-      <input type="hidden" name="csrf" value="{{ csrf }}">
-      <button type="submit" class="danger" hx-post="{{ p }}/shutdown" hx-target="#result"
-              hx-disabled-elt="this" hx-sync="this:drop"
-            hx-confirm="Shut down {{ d.name }}?">Shutdown</button>
-    </form>
-    <form method="post" action="{{ p }}/reboot" class="inline">
-      <input type="hidden" name="csrf" value="{{ csrf }}">
-      <button type="submit" class="danger" hx-post="{{ p }}/reboot" hx-target="#result"
-              hx-disabled-elt="this" hx-sync="this:drop"
-            hx-confirm="Reboot {{ d.name }}?">Reboot</button>
-    </form>
-    {% endif %}
-    <a class="btn" href="{{ p }}/edit">Edit</a>
-  </div>
+<section class="block" aria-labelledby="h-status">
+  <h2 id="h-status">Status</h2>
+  {% include "_device_card.html" %}
+  {% include "_status.html" %}
 </section>
 
-<section class="card">
-  <h2>Info</h2>
-  <dl class="info">
-    <dt>Host</dt><dd>{{ d.ssh_user }}@{{ d.host }}:{{ d.ssh_port }}</dd>
-    <dt>Type</dt><dd>{{ d.type }} ({{ d.shutdown_mode }})</dd>
-    <dt>MAC</dt><dd>{{ d.mac or "not set" }}{% if d.broadcast %} via {{ d.broadcast }}{% endif %}</dd>
-    <dt>Groups</dt><dd>{{ d.groups|join(", ") or "-" }}</dd>
-    {% if info and info.hostname %}
-    <dt>Hostname</dt><dd>{{ info.hostname }}</dd>
-    {% elif info %}
-    <dt>Uptime</dt><dd>{{ info.uptime_s|uptime }}</dd>
-    <dt>Load</dt><dd>{{ info.load1 }}</dd>
-    <dt>Memory</dt><dd>{{ info.mem_used_pct }}%</dd>
-    <dt>Disk /</dt><dd>{{ info.disk_root_pct }}%</dd>
-    {% if info.cpu_temp_c is not none %}<dt>CPU temp</dt><dd>{{ info.cpu_temp_c }} C</dd>{% endif %}
-    <dt>Kernel</dt><dd>{{ info.kernel }}</dd>
-    {% if info.pve_version %}<dt>Proxmox</dt><dd>{{ info.pve_version }} ({{ info.vms_running }} VMs, {{ info.cts_running }} CTs running)</dd>{% endif %}
-    {% else %}
-    <dt>Live info</dt><dd>unavailable: {{ info_error }}</dd>
-    {% endif %}
-    <dt>Wake test</dt><dd>{{ d.wake_test_result or "never run" }}</dd>
-    {% if d.notes %}<dt>Notes</dt><dd class="pre">{{ d.notes }}</dd>{% endif %}
-  </dl>
-</section>
-
-<section class="card">
-  <h2>SSH enrollment</h2>
-  <p>Option A: run this on {{ d.name }} as {{ d.ssh_user }} to install the Wakeboard key:</p>
-  {% if enroll_cmd %}
-  <pre class="cmd">{{ enroll_cmd }}</pre>
-  <p class="hint">Public key: <code>{{ pubkey }}</code></p>
-  {% else %}
-  <p class="msg bad">unavailable: the Wakeboard key could not be read.</p>
+<section class="block" aria-labelledby="h-power">
+  <h2 id="h-power">Power</h2>
+  {% if card.is_self %}
+  <p class="msg warn">{{ card.title }} runs or hosts Wakeboard. Turning it off takes Wakeboard offline, and Wakeboard cannot wake its own host.</p>
   {% endif %}
-  <p>Option B: enroll with the password once. It is used for this one connection and never stored.</p>
-  <form method="post" action="{{ p }}/enroll">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <label>SSH password for {{ d.ssh_user }}@{{ d.host }}
-      <input type="password" name="password" autocomplete="off" required></label>
-    <button type="submit" hx-post="{{ p }}/enroll" hx-target="#result">Enroll with password once</button>
-  </form>
-  <form method="post" action="{{ p }}/ack-host-key" class="inline">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <button type="submit" hx-post="{{ p }}/ack-host-key" hx-target="#result"
-            hx-disabled-elt="this" hx-sync="this:drop"
-            hx-confirm="Accept the new host key of {{ d.name }}? Only do this if you know why it changed.">Acknowledge changed host key</button>
-  </form>
-</section>
-
-<section class="card">
-  <h2>Wake-on-LAN</h2>
   <div class="row">
-    <form method="post" action="{{ p }}/wol-check" class="inline">
-      <input type="hidden" name="csrf" value="{{ csrf }}">
-      <button type="submit" hx-post="{{ p }}/wol-check" hx-target="#result">WoL check</button>
-    </form>
-    <form method="post" action="{{ p }}/wake-test" class="inline">
-      <input type="hidden" name="csrf" value="{{ csrf }}">
-      <button type="submit" class="danger" hx-post="{{ p }}/wake-test" hx-target="#result"
-              hx-disabled-elt="this" hx-sync="this:drop"
-            hx-confirm="Run wake test: this shuts {{ d.name }} down and wakes it again. Continue?">Run wake test</button>
-    </form>
+    {{ m.ask_link(asks.reboot, "Restart") }}
+    {{ m.ask_link(asks.shutdown, "Shut down", "btn stoptext") }}
   </div>
-  <form method="post" action="{{ p }}/enable-wol">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <label>Method
-      <select name="preset">{% for key, label in wol_presets.items() %}<option value="{{ key }}"{% if d.wol_method == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
-    <button type="submit" class="danger" hx-post="{{ p }}/enable-wol" hx-target="#result"
-            hx-disabled-elt="this" hx-sync="this:drop"
-            hx-confirm="Enable Wake-on-LAN (persistent) on {{ d.name }}? This changes its network configuration over SSH.">Enable WoL (persistent)</button>
-    <p class="hint">Writes a persistent WoL setting on the device over SSH. Needs passwordless sudo
-      (or root/admin login). Auto picks the method for you.</p>
-  </form>
+  {% if others %}<p class="hint">These act on {{ d.os_label or d.name }}, so they only work while it is the running system.</p>{% endif %}
 </section>
 
-<section class="card">
-  <h2>History</h2>
-  {% if history %}
-  <table class="audit">
-    <thead><tr><th>Time (UTC)</th><th>Caller</th><th>Action</th><th>Result</th></tr></thead>
-    <tbody>
-    {% for row in history %}<tr><td>{{ row.ts }}</td><td>{{ row.caller }}</td><td>{{ row.action }}</td><td>{{ row.result }}</td></tr>{% endfor %}
-    </tbody>
-  </table>
-  {% else %}<p>No history yet.</p>{% endif %}
+<section class="block" aria-labelledby="h-setup">
+  <h2 id="h-setup">Setup</h2>
+  <details class="fold">
+    <summary>Connection{{ m.icon("down") }}</summary>
+    <dl class="facts">
+      <div><dt>Address</dt><dd>{{ d.host }}</dd></div>
+      <div><dt>SSH login</dt><dd>{{ d.ssh_user }}, port {{ d.ssh_port }}</dd></div>
+      <div><dt>System</dt><dd>{{ type_labels[d.type] }}</dd></div>
+      <div><dt>MAC address</dt><dd>{{ d.mac or "Not set" }}{% if d.broadcast %} via {{ d.broadcast }}{% endif %}</dd></div>
+      <div><dt>Shutdown</dt><dd>{{ "Stops VMs and containers first" if d.shutdown_mode == "graceful-proxmox" else "Plain" }}</dd></div>
+      <div><dt>Groups</dt><dd>{{ d.groups|join(", ") or "None" }}</dd></div>
+      {% if d.machine %}<div><dt>Boot entry</dt><dd>{{ d.boot_entry or "Not set" }}</dd></div>{% endif %}
+    </dl>
+    {% if d.notes %}<h3>Notes</h3><p class="pre">{{ d.notes }}</p>{% endif %}
+  </details>
+  <details class="fold">
+    <summary>SSH key{{ m.icon("down") }}</summary>
+    <p>Wakeboard signs in to {{ d.name }} with its own key. Install it in one of two ways.</p>
+    <h3>Paste a command</h3>
+    <p>Run this on {{ d.name }} as {{ d.ssh_user }}:</p>
+    {% if enroll_cmd %}
+    <pre class="cmd" tabindex="0">{{ enroll_cmd }}</pre>
+    <p class="hint">Only the public key: <code>{{ pubkey }}</code></p>
+    {% else %}<p class="msg bad">The Wakeboard key could not be read.</p>{% endif %}
+    <h3>Or use the password once</h3>
+    <form method="post" action="{{ p }}/enroll" class="stack" hx-post="{{ p }}/enroll" hx-target="#enroll-result" hx-disabled-elt="find button" hx-sync="this:drop">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>SSH password of {{ d.ssh_user }}
+        <input type="password" name="password" autocomplete="off" required></label>
+      <p class="hint">Used for this one connection and never stored.</p>
+      <button type="submit" class="btn">Install the key</button>
+    </form>
+    <div id="enroll-result" aria-live="polite"></div>
+    <h3>Host key changed?</h3>
+    <p>After a reinstall the machine shows a new host key, and Wakeboard refuses to connect until you accept it.</p>
+    {{ m.ask_link(asks["ack-host-key"], "Accept new host key") }}
+  </details>
+  <details class="fold">
+    <summary>Wake-on-LAN{{ m.icon("down") }}</summary>
+    <p>Last wake test: {{ d.wake_test_result or "never run" }}.</p>
+    <div class="row">
+      <form method="post" action="{{ p }}/wol-check" data-run data-title="Checking Wake-on-LAN on {{ card.title }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button type="submit" class="btn">Check settings</button>
+      </form>
+      {{ m.ask_link(asks["wake-test"], "Run a wake test") }}
+    </div>
+    <form method="post" action="{{ p }}/enable-wol" class="stack" data-ask-form="enable-wol" data-target="{{ d.name }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>Method
+        <select name="preset">{% for key, label in wol_presets.items() %}<option value="{{ key }}"{% if d.wol_method == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+      <p class="hint">Changes a setting on the machine over SSH that survives restarts. Autodetect is right for most machines.</p>
+      <button type="submit" class="btn">Turn on Wake-on-LAN</button>
+    </form>
+  </details>
+  <details class="fold">
+    <summary>Remove{{ m.icon("down") }}</summary>
+    <p>Takes {{ d.name }} out of Wakeboard. The machine itself is not touched.</p>
+    {{ m.ask_link(asks.delete, "Remove " ~ d.name, "btn stoptext") }}
+  </details>
 </section>
 
-<section class="card">
-  <h2>Remove</h2>
-  <form method="post" action="{{ p }}/delete" class="inline">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <button type="submit" class="danger" hx-post="{{ p }}/delete"
-            hx-disabled-elt="this" hx-sync="this:drop"
-            hx-confirm="Remove {{ d.name }} from Wakeboard? The machine itself is not touched.">Remove device</button>
-  </form>
+<section class="block" aria-labelledby="h-history">
+  <h2 id="h-history">History</h2>
+  {% if history %}<p class="hint">Newest first. Times are in UTC.</p>
+  {% with rows = history, show_target = false %}{% include "_log.html" %}{% endwith %}
+  {% else %}<p class="hint">Nothing has happened here yet.</p>{% endif %}
 </section>
+</div>
 {% endblock %}

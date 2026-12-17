@@ -1,0 +1,13 @@
+{% import "_macros.html" as m %}
+<div class="cards one" data-poll="/devices/{{ d.name|q }}/card">
+<article class="card {{ card.state }}" data-key="{{ card.key }}">
+  <div class="head">
+    {{ m.lamp(card.state) }}
+    <div class="who"><p class="state big">{{ card.status }}{% if card.is_self %}<span class="tag">Hosts Wakeboard</span>{% endif %}</p></div>
+    <div class="act">{% if card.state != "up" and card.state != "busy" and card.wake %}{{ m.wake_button(card, csrf, "btn go" if card.state == "down" else "btn") }}{% endif %}</div>
+  </div>
+  {% if card.systems %}{{ m.segments(card) }}{% endif %}
+  {% if card.note %}<p class="note">{{ card.note }}</p>{% endif %}
+  {{ m.job_row(card) }}
+</article>
+</div>

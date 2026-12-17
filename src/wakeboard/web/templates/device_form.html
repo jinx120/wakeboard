@@ -1,56 +1,66 @@
 {% extends "base.html" %}
-{% block title %}{{ "Edit " ~ device.name if editing else "Add device" }}{% endblock %}
+{% import "_macros.html" as m %}
+{% block title %}{{ "Edit " ~ device.name if editing else "Add a machine" }}{% endblock %}
 {% block content %}
-<section class="card narrow">
-  {% if editing %}
-  <h1>Edit {{ device.name }}</h1>
-  {% else %}
-  <h1>Add a device</h1>
-  <p class="hint">Step 1 of 2: describe the machine. Next you install the Wakeboard SSH key on it
-    (paste a command, or enroll once with its password).</p>
-  {% endif %}
-  {% if error %}<p class="msg bad">{{ error }}</p>{% endif %}
-  <form method="post" action="{{ '/devices/' ~ device.name|q ~ '/edit' if editing else '/devices/new' }}">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <label>Name <input name="name" value="{{ form.name or '' }}" required maxlength="64"></label>
-    <label>Host (IP or hostname) <input name="host" value="{{ form.host or '' }}" required maxlength="253"></label>
-    <label>SSH user <input name="ssh_user" value="{{ form.ssh_user or 'root' }}" maxlength="32"></label>
-    <label>SSH port <input name="ssh_port" type="number" min="1" max="65535" value="{{ form.ssh_port or 22 }}"></label>
-    <label>Type
-      <select name="type">
-        {% for t in types %}<option value="{{ t }}"{% if (form.type or "linux") == t %} selected{% endif %}>{{ t }}</option>{% endfor %}
-      </select>
-    </label>
-    <label>Shutdown mode
+<div class="narrow">
+<p class="back"><a href="{{ '/devices/' ~ device.name|q if editing else '/' }}">{{ m.icon("next") }}{{ device.name if editing else "Machines" }}</a></p>
+<div class="pagehead"><h1>{{ "Edit " ~ device.name if editing else "Add a machine" }}</h1></div>
+{% if not editing %}<p class="hint">After this you install Wakeboard's SSH key on it.</p>{% endif %}
+{% if error %}<p class="msg bad" role="alert">{{ error }}</p>{% endif %}
+<form method="post" action="{{ '/devices/' ~ device.name|q ~ '/edit' if editing else '/devices/new' }}" class="stack panel">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Name <input name="name" value="{{ form.name or '' }}" required maxlength="64" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
+  <label>IP address or hostname <input name="host" value="{{ form.host or '' }}" required maxlength="253" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
+  <label>System
+    <select name="type">
+      {% for t in types %}<option value="{{ t }}"{% if (form.type or "linux") == t %} selected{% endif %}>{{ type_labels[t] }}{{ " (other)" if t == "linux" }}</option>{% endfor %}
+    </select>
+  </label>
+  <div class="pair">
+    <label>SSH user <input name="ssh_user" value="{{ form.ssh_user or 'root' }}" maxlength="32" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
+    <label>SSH port <input name="ssh_port" type="number" inputmode="numeric" min="1" max="65535" value="{{ form.ssh_port or 22 }}"></label>
+  </div>
+  <label>MAC address <span class="opt">optional</span>
+    <input name="mac" value="{{ form.mac or '' }}" placeholder="aa:bb:cc:dd:ee:ff" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
+  <p class="hint">Needed to wake it. Wakeboard can find it later through "Check settings" under Wake-on-LAN.</p>
+
+  <details class="fold"{% if form.machine or form.os_label or form.boot_entry %} open{% endif %}>
+    <summary>Dual boot{{ m.icon("down") }}</summary>
+    <p class="hint">For a computer with more than one system. Add each system as its own entry, with the same machine name.</p>
+    <label>Machine name
+      <input name="machine" value="{{ form.machine or '' }}" maxlength="64" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
+    <label>Name of this system <input name="os_label" value="{{ form.os_label or '' }}" maxlength="32" placeholder="Windows"></label>
+    <label>Boot entry that starts this system
+      <input name="boot_entry" value="{{ form.boot_entry or '' }}" maxlength="128" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
+    <p class="hint">Its exact name in the firmware. On Linux, <code>efibootmgr</code> lists the names. On Windows, <code>bcdedit /enum firmware</code> does.</p>
+  </details>
+
+  <details class="fold">
+    <summary>Advanced{{ m.icon("down") }}</summary>
+    <label>Groups <span class="opt">separated by commas</span> <input name="groups" value="{{ form.groups or '' }}" autocapitalize="off" autocomplete="off"></label>
+    <label>Shutdown
       <select name="shutdown_mode">
-        <option value="">automatic (graceful for Proxmox)</option>
-        {% for m in ["plain", "graceful-proxmox"] %}<option value="{{ m }}"{% if form.shutdown_mode == m %} selected{% endif %}>{{ m }}</option>{% endfor %}
+        <option value="">Automatic (stops VMs first on Proxmox)</option>
+        {% for v, t in [("plain", "Plain"), ("graceful-proxmox", "Stop VMs and containers first")] %}<option value="{{ v }}"{% if form.shutdown_mode == v %} selected{% endif %}>{{ t }}</option>{% endfor %}
       </select>
     </label>
-    <label>WoL method (used by "Enable WoL"; auto detects it)
+    <label>Wake-on-LAN method
       <select name="wol_method">
         {% for key, label in wol_presets.items() %}<option value="{{ key }}"{% if (form.wol_method or "auto") == key %} selected{% endif %}>{{ label }}</option>{% endfor %}
       </select>
     </label>
-    <label>MAC address (optional; the WoL check can discover it)
-      <input name="mac" value="{{ form.mac or '' }}" placeholder="aa:bb:cc:dd:ee:ff"></label>
-    <label>Broadcast address (optional)
-      <input name="broadcast" value="{{ form.broadcast or '' }}" placeholder="192.168.1.255"></label>
-    <label>Groups (comma separated) <input name="groups" value="{{ form.groups or '' }}"></label>
-    <label>Dual boot: machine name (the same on every system of one computer)
-      <input name="machine" value="{{ form.machine or '' }}" maxlength="64"></label>
-    <label>Dual boot: system label <input name="os_label" value="{{ form.os_label or '' }}" maxlength="32"></label>
-    <label>Dual boot: firmware boot entry that starts this system
-      <input name="boot_entry" value="{{ form.boot_entry or '' }}" maxlength="128"></label>
+    <label>Broadcast address <span class="opt">optional</span>
+      <input name="broadcast" value="{{ form.broadcast or '' }}" placeholder="192.0.2.255" autocomplete="off"></label>
     <label>Notes <textarea name="notes" rows="3" maxlength="2000">{{ form.notes or '' }}</textarea></label>
-    <label class="check"><input type="checkbox" name="allow_run_command" value="1"{% if form.allow_run_command == "1" %} checked{% endif %}> Allow run_command (MCP/API)</label>
-    <label class="check"><input type="checkbox" name="bios_verified" value="1"{% if form.bios_verified == "1" %} checked{% endif %}> Wake-on-LAN enabled in BIOS</label>
-    <label class="check"><input type="checkbox" name="is_self" value="1"{% if form.is_self == "1" %} checked{% endif %}> This machine runs or hosts Wakeboard</label>
-    <p class="hint">Wakeboard detects the machine it runs on by its interface addresses. If Wakeboard
-      runs in a VM or container on another host (a Proxmox node, say), that hypervisor is not detected:
-      tick this box for it so group and "all" actions never power it off.</p>
-    <button type="submit" class="primary">{{ "Save" if editing else "Add device" }}</button>
+    <label class="check"><input type="checkbox" name="is_self" value="1"{% if form.is_self == "1" %} checked{% endif %}><span>This machine runs or hosts Wakeboard</span></label>
+    <p class="hint">Tick this for a hypervisor that Wakeboard runs inside: it cannot be detected. Group actions then never turn it off.</p>
+    <label class="check"><input type="checkbox" name="bios_verified" value="1"{% if form.bios_verified == "1" %} checked{% endif %}><span>Wake-on-LAN is enabled in the BIOS</span></label>
+    <label class="check"><input type="checkbox" name="allow_run_command" value="1"{% if form.allow_run_command == "1" %} checked{% endif %}><span>Allow the API and MCP to run commands on it</span></label>
+  </details>
+  <div class="row">
+    <button type="submit" class="btn main">{{ "Save" if editing else "Add machine" }}</button>
     <a class="btn" href="{{ '/devices/' ~ device.name|q if editing else '/' }}">Cancel</a>
-  </form>
-</section>
+  </div>
+</form>
+</div>
 {% endblock %}

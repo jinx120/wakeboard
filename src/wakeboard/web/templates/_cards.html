@@ -1,33 +1,31 @@
-<div id="cards" class="cards" hx-get="/partials/cards" hx-trigger="every 5s" hx-swap="outerHTML">
-{% for d in devices %}
-  {% set state = "up" if d.up is true else ("down" if d.up is false else "unknown") %}
-  <article class="card device {{ state }}">
-    <header>
-      <a class="name" href="/devices/{{ d.name|q }}">{{ d.name }}</a>
-      <span class="badge {{ state }}">{{ state }}</span>
-      {% if d.is_self %}<span class="badge warn" title="Runs or hosts Wakeboard">self: hosts Wakeboard</span>{% endif %}
-    </header>
-    <p class="meta">{{ d.host }} &middot; {{ d.type }}{% if d.groups %} &middot; {{ d.groups|join(", ") }}{% endif %}</p>
-    <p class="meta">Uptime: {{ d.info.uptime_s|uptime if d.info else "-" }}</p>
-    <div class="row">
-      <form method="post" action="/devices/{{ d.name|q }}/wake" class="inline">
-        <input type="hidden" name="csrf" value="{{ csrf }}">
-        <button type="submit" hx-post="/devices/{{ d.name|q }}/wake" hx-target="#result">Wake</button>
-      </form>
-      {% if d.is_self %}
-      <a class="btn danger" href="/confirm/shutdown?target={{ d.name|q }}">Shutdown...</a>
-      <a class="btn danger" href="/confirm/reboot?target={{ d.name|q }}">Reboot...</a>
-      {% else %}
-      <form method="post" action="/devices/{{ d.name|q }}/shutdown" class="inline">
-        <input type="hidden" name="csrf" value="{{ csrf }}">
-        <button type="submit" class="danger" hx-post="/devices/{{ d.name|q }}/shutdown" hx-target="#result"
-                hx-disabled-elt="this" hx-sync="this:drop"
-            hx-confirm="Shut down {{ d.name }}?">Shutdown</button>
-      </form>
+{% import "_macros.html" as m %}
+<div id="cards" class="cards" data-poll="/partials/cards">
+{% for c in cards %}
+  <article class="card {{ c.state }}" data-key="{{ c.key }}">
+    <div class="head">
+      {{ m.lamp(c.state) }}
+      <div class="who">
+        <h2><a href="/devices/{{ c.main.name|q }}">{{ c.title }}{{ m.icon("next") }}</a></h2>
+        <p class="state">{{ c.status }}{% if c.is_self %}<span class="tag">Hosts Wakeboard</span>{% endif %}</p>
+      </div>
+      <div class="act">
+      {% if c.state == "up" %}{{ m.power_menu(c) }}
+      {% elif c.state != "busy" and c.wake %}{{ m.wake_button(c, csrf, "btn go" if c.state == "down" else "btn") }}
       {% endif %}
+      </div>
     </div>
+    {% if c.systems %}{{ m.segments(c) }}{% endif %}
+    {% if c.note %}<p class="note">{{ c.note }}</p>{% endif %}
+    {% if c.stats and c.state == "up" %}
+    <dl class="stats">{% for k, v in c.stats %}<div><dt>{{ k }}</dt><dd>{{ v }}</dd></div>{% endfor %}</dl>
+    {% endif %}
+    {{ m.job_row(c) }}
   </article>
 {% else %}
-  <p>No devices yet. <a href="/devices/new">Add one</a>.</p>
+  <div class="empty" data-key="empty">
+    <h2>No machines yet</h2>
+    <p>Add the first one. You need its address and an SSH login.</p>
+    <a class="btn go" href="/devices/new">Add a machine</a>
+  </div>
 {% endfor %}
 </div>

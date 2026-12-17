@@ -4,17 +4,19 @@ Safety rules live in Service; this module only adds the browser concerns:
 session cookies, CSRF on every POST (checked once, in the router dependency),
 security headers, and turning every Service error into a readable page.
 """
+import hashlib
 import hmac
 import ipaddress
 import logging
 import re
 import secrets
+import time
 from pathlib import Path
 from urllib.parse import quote
 
 import asyncssh
 from fastapi import APIRouter, Depends, FastAPI, Request
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader
 
@@ -23,9 +25,10 @@ from wakeboard.auth import MIN_PASSWORD, SESSION_MAX_AGE, LockedOut
 from wakeboard.devices import (NAME_RE, RESERVED_NAMES, TYPE_ORDER, VALID_SHUTDOWN_MODES, VALID_TYPES, Device,
                                DuplicateDevice, UnknownDevice, valid_name)
 from wakeboard.service import (AuditUnavailable, ConfirmationRequired, InvalidRequest,
-                               RunCommandDisabled, SelfTargetRefused)
+                               RunCommandDisabled)
 from wakeboard.ssh import ConnectFailed, EnrollmentFailed, HostKeyChanged
 from wakeboard.targets import NoDevices, UnknownTarget, is_bulk, resolve_targets
+from wakeboard.web import present
 from wakeboard.wol import normalize_mac
 from wakeboard.wolenable import PRESETS
 
@@ -48,15 +51,16 @@ SECURITY_HEADERS = [
 
 _HERE = Path(__file__).parent
 _USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")
-DEVICE_ACTIONS = {"wake", "shutdown", "reboot", "wol-check", "wake-test", "enable-wol", "enroll",
+DEVICE_ACTIONS = {"wake", "shutdown", "reboot", "switch-os", "wol-check", "wake-test", "enable-wol", "enroll",
                   "ack-host-key", "delete", "edit"}
 BULK_ACTIONS = {"wake", "shutdown", "reboot"}
-# actions that must be confirmed: bulk ones via the confirm page, device ones via hx-confirm
-# (HTMX) or, without JavaScript, the confirm page (a plain POST without confirm=1 is sent there)
+# Actions that need confirm=1: app.js asks in a popup, and without JavaScript the confirm page
+# does (a plain POST without confirm=1 is sent there). Every other caller gets a 409.
 BULK_CONFIRM_ACTIONS = {"shutdown", "reboot"}
-DEVICE_CONFIRM_ACTIONS = {"shutdown", "reboot", "wake-test", "enable-wol", "delete", "ack-host-key"}
-CONFIRM_VERBS = {"shutdown": "Shut down", "reboot": "Reboot", "wake-test": "Run the wake test on", "enable-wol": "Enable Wake-on-LAN on",
-                 "delete": "Remove", "ack-host-key": "Accept the new host key of"}
+DEVICE_CONFIRM_ACTIONS = {"shutdown", "reboot", "switch-os", "wake-test", "enable-wol", "delete", "ack-host-key"}
+# actions that run as a background job when app.js asks for JSON: URL name -> Service.start name
+JOB_ACTIONS = {"wake": "wake", "shutdown": "shutdown", "reboot": "reboot", "switch-os": "switch_os",
+               "wol-check": "wake_check", "wake-test": "wake_test", "enable-wol": "enable_wol"}
 
 
 # ---- plumbing --------------------------------------------------------------------
@@ -100,21 +104,36 @@ def _is_hx(request: Request) -> bool:
     return request.headers.get("hx-request") == "true"
 
 
+def _wants_json(request: Request) -> bool:
+    """app.js asks for JSON; browsers without it never do."""
+    return "application/json" in request.headers.get("accept", "")
+
+
+def _asset(name: str) -> str:
+    """Static URL that changes with the content, so a phone never mixes old and new files."""
+    digest = hashlib.sha256((_HERE / "static" / name).read_bytes()).hexdigest()[:10]
+    return f"/static/{name}?v={digest}"
+
+
+def _failure(e: Exception, what: str) -> tuple[int, str]:
+    """(status, readable message) for anything a Service call can raise."""
+    if isinstance(e, ConfirmationRequired):          # includes SelfTargetRefused
+        return 409, str(e)
+    if isinstance(e, UnknownTarget):
+        return 404, "No such device or group."
+    if isinstance(e, NoDevices):
+        return 404, f"Nothing to do: {e}"
+    if isinstance(e, (RunCommandDisabled, InvalidRequest)):
+        return 400, str(e)
+    if isinstance(e, AuditUnavailable):
+        return 503, str(e)
+    log.error("%s failed unexpectedly: %s", what, type(e).__name__)
+    return 500, "Internal error; nothing more is known. See server logs."
+
+
 def _cookie(response: Response, request: Request, name: str, value: str, max_age: int | None) -> None:
     response.set_cookie(name, value, max_age=max_age, path="/", httponly=True,
                         samesite="strict", secure=_is_https(request))
-
-
-def _fmt_uptime(s) -> str:
-    if s is None:
-        return "-"
-    s = int(s)
-    d, h, m = s // 86400, s % 86400 // 3600, s % 3600 // 60
-    if d:
-        return f"{d}d {h}h"
-    if h:
-        return f"{h}h {m}m"
-    return f"{m}m"
 
 
 def _q(v) -> str:
@@ -123,10 +142,12 @@ def _q(v) -> str:
 
 def _env() -> Environment:
     env = Environment(loader=FileSystemLoader(str(_HERE / "templates")), autoescape=True)
-    env.filters["uptime"] = _fmt_uptime
+    env.filters["uptime"] = present.uptime
     env.globals["types"] = TYPE_ORDER
     env.globals["wol_presets"] = PRESETS
     env.filters["q"] = _q
+    env.globals["type_labels"] = present.TYPE_LABELS
+    env.globals["css_url"], env.globals["js_url"] = _asset("style.css"), _asset("app.js")
     return env
 
 
@@ -255,6 +276,10 @@ def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
 
     r = APIRouter(dependencies=[Depends(guard)])
 
+    def page(request: Request, template: str, csrf: str, authed: bool, **ctx) -> str:
+        return env.get_template(template).render(csrf=csrf, authed=authed,
+                                                 base=request.scope.get("wakeboard_base", ""), **ctx)
+
     def render(request: Request, template: str, status: int = 200, *, anon: str | None = None,
                headers: dict | None = None, **ctx) -> HTMLResponse:
         if anon is not None:
@@ -264,11 +289,20 @@ def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
             s = session_of(request)
             csrf = auth.csrf_token("s:" + s) if s else ""
             authed = s is not None
-        html = env.get_template(template).render(csrf=csrf, authed=authed, **ctx)
-        resp = HTMLResponse(html, status_code=status, headers=headers)
+        resp = HTMLResponse(page(request, template, csrf, authed, **ctx), status_code=status, headers=headers)
         resp.headers["cache-control"] = "no-store"
         if anon is not None:
             _cookie(resp, request, ANON_COOKIE, anon, None)
+        return resp
+
+    def fragment(request: Request, template: str, **ctx) -> Response:
+        """A part of a page that app.js polls: 304 when nothing changed. It holds the session's
+        CSRF token, so the tag differs per session too."""
+        resp = render(request, template, **ctx)
+        tag = f'"{hashlib.sha256(resp.body).hexdigest()[:32]}"'
+        if request.headers.get("if-none-match") == tag:
+            return Response(status_code=304, headers={"etag": tag, "cache-control": "no-store"})
+        resp.headers["etag"] = tag
         return resp
 
     def anon_nonce(request: Request) -> str:
@@ -296,26 +330,37 @@ def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
         """Await a Service call; every error becomes a readable message, never a 500 page."""
         try:
             res = await coro
-        except SelfTargetRefused as e:
-            return result(request, title, message=str(e), ok=False, confirm_url=confirm_url, status=409)
-        except ConfirmationRequired as e:
-            return result(request, title, message=str(e), ok=False, confirm_url=confirm_url, status=409)
-        except UnknownTarget:
-            return result(request, title, message="No such device or group.", ok=False, status=404)
-        except NoDevices as e:
-            return result(request, title, message=f"Nothing to do: {e}", ok=False, status=404)
-        except (RunCommandDisabled, InvalidRequest) as e:
-            return result(request, title, message=str(e), ok=False, status=400)
-        except AuditUnavailable as e:
-            return result(request, title, message=str(e), ok=False, status=503)
         except Exception as e:
-            log.error("%s failed unexpectedly: %s", title, type(e).__name__)
-            return result(request, title, message="Internal error; nothing more is known. See server logs.",
-                          ok=False, status=500)
+            status, message = _failure(e, title)
+            return result(request, title, message=message, ok=False, status=status,
+                          confirm_url=confirm_url if status == 409 else None)
         return result(request, title, results=res)
 
     def confirm_url(action: str, target: str) -> str:
         return f"/confirm/{action}?target={_q(target)}"
+
+    def needs_confirm(request: Request, title: str, url: str, warn: str | None = None) -> Response:
+        """Nothing ran: this request did not say that a human confirmed it."""
+        message = "This needs to be confirmed first." + (f" WARNING: {warn}" if warn else "")
+        if _wants_json(request):
+            return JSONResponse({"error": message}, 409)
+        if _is_hx(request):
+            return result(request, title, message=message, ok=False, confirm_url=url, status=409)
+        return RedirectResponse(url, status_code=303)
+
+    async def job_json(job: dict, history: list[dict] = (), devices: list[dict] | None = None) -> dict:
+        devices = await service.list_devices() if devices is None else devices
+        return {**job, "view": present.job_view(job, devices, history)}
+
+    async def start_job(title: str, action: str, target: str, **options) -> JSONResponse:
+        """Start the action and answer at once. Refusals come back as {"error": ...}."""
+        try:
+            job = await service.start(JOB_ACTIONS[action], target, CALLER, **options)
+        except Exception as e:
+            status, message = _failure(e, title)
+            return JSONResponse({"error": present.sentence(message)}, status)
+        return JSONResponse(await job_json(service.jobs.get(job.id), service.jobs.list()), 202,
+                            headers={"cache-control": "no-store"})
 
     # -- login / setup / logout
 
@@ -375,7 +420,8 @@ def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
     async def cards_ctx() -> dict:
         devices = await service.list_devices()
         groups = sorted({g for d in devices for g in d["groups"]}, key=str.lower)
-        return {"devices": devices, "groups": groups}
+        cards = present.cards(devices, service.jobs.list(), time.time())
+        return {"cards": cards, "groups": groups}
 
     @r.get("/")
     async def dashboard(request: Request):
@@ -383,7 +429,23 @@ def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
 
     @r.get("/partials/cards")
     async def cards(request: Request):
-        return render(request, "_cards.html", **(await cards_ctx()))
+        return fragment(request, "_cards.html", **(await cards_ctx()))
+
+    # -- jobs
+
+    @r.get("/jobs")
+    async def jobs_list():
+        """Running and recent jobs, newest first."""
+        jobs, devices = service.jobs.list(), await service.list_devices()
+        return JSONResponse({"jobs": [await job_json(j, jobs, devices) for j in jobs]},
+                            headers={"cache-control": "no-store"})
+
+    @r.get("/jobs/{job_id}")
+    async def job_detail(job_id: str):
+        job = service.jobs.get(job_id)
+        if job is None:
+            return JSONResponse({"error": "No such job."}, 404)
+        return JSONResponse(await job_json(job, service.jobs.list()), headers={"cache-control": "no-store"})
 
     # -- confirm + bulk
 
@@ -402,18 +464,26 @@ def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
         bulk = is_bulk(target, repo)
         if bulk and action not in BULK_CONFIRM_ACTIONS:
             raise WebError(404, "Not found.")
-        selfs = {d["name"] for d in await service.list_devices() if d["is_self"]}
-        affected = [d.name for d in members if not (bulk and d.name in selfs)]
-        # only devices the target names: a self device outside the group is not "excluded" from it
-        # ('all' already drops stored self devices in resolve_targets, so list them from the repo)
-        named = repo.list() if target.lower() == "all" else members
-        excluded = sorted(d.name for d in named if d.name in selfs) if bulk else []
-        post_to = f"/bulk/{action}" if bulk else f"/devices/{_q(target)}/{action}"
-        return render(request, "confirm.html", action=action, verb=CONFIRM_VERBS[action],
-                      target=target, bulk=bulk,
-                      affected=affected, excluded=excluded, is_self=(not bulk and target in selfs),
-                      post_to=post_to, preset=preset if action == "enable-wol" else None,
-                      preset_label=PRESETS.get(preset))
+        devices = {d["name"]: d for d in await service.list_devices()}
+        if bulk:
+            eligible = [d for d in members if not devices[d.name]["is_self"]]
+            idle = await service.idle_siblings(eligible)     # as Service does
+            # only devices the target names: a self device outside the group is not "excluded" from it
+            # ('all' already drops stored self devices in resolve_targets, so list them from the repo)
+            named = repo.list() if target.lower() == "all" else members
+            ask = present.ask_bulk(action, target,
+                                   [devices[d.name] for d in eligible if d.name not in idle],
+                                   [devices[d.name] for d in named if devices[d.name]["is_self"]],
+                                   [devices[n] for n in idle])
+        else:
+            d = devices[members[0].name]
+            if action == "switch-os" and not d["switchable"]:
+                raise WebError(400, f"No boot entry is configured for {d['name']}, or it has no other system.")
+            ask = present.ask_device(action, d, list(devices.values()), preset=preset,
+                                     preset_label=PRESETS.get(preset))
+        if _wants_json(request):
+            return JSONResponse(ask, headers={"cache-control": "no-store"})
+        return render(request, "confirm.html", ask=ask)
 
     @r.post("/bulk/{action}")
     async def bulk(request: Request, action: str):
@@ -425,8 +495,10 @@ def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
         if not target:
             raise WebError(400, "No target given.")
         title = f"{action} {target}"
-        if action in BULK_CONFIRM_ACTIONS and not confirm and not _is_hx(request):
-            return RedirectResponse(confirm_url(action, target), status_code=303)
+        if action in BULK_CONFIRM_ACTIONS and not confirm:
+            return needs_confirm(request, title, confirm_url(action, target))
+        if _wants_json(request):
+            return await start_job(title, action, target, **({"confirm": True} if action != "wake" else {}))
         if action == "wake":
             coro = service.wake(target, caller=CALLER)
         elif action == "shutdown":
@@ -469,12 +541,11 @@ def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
             return []
         return [row for row in rows if row["target"] == name][:HISTORY_LIMIT]
 
-    @r.get("/devices/{name}")
-    async def device_detail(request: Request, name: str):
-        d = get_device(name)
+    async def live_status(d: Device) -> dict:
+        """Asks the machine itself: slow when it is off or far away."""
         info, info_error, status = None, None, "unknown"
         try:
-            st = (await service.device_status(name)).get(d.name) or {}
+            st = (await service.device_status(d.name)).get(d.name) or {}
             status = st.get("status", "unknown")
             info = st.get("info")
             if info is None:
@@ -482,15 +553,41 @@ def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
         except Exception as e:
             log.warning("status for %s failed: %s", d.name, type(e).__name__)
             info_error = "status check failed"
+        return {"live": True, "dev_status": status, "info": info, "info_error": info_error}
+
+    @r.get("/devices/{name}/status")
+    async def device_status(request: Request, name: str):
+        """The live part of the device page, loaded after the page itself."""
+        d = get_device(name)
+        return render(request, "_status.html", d=d, **(await live_status(d)))
+
+    @r.get("/devices/{name}/card")
+    async def device_card(request: Request, name: str):
+        d, devices = get_device(name), await service.list_devices()
+        me = next(x for x in devices if x["name"] == d.name)
+        return fragment(request, "_device_card.html", d=d,
+                        card=present.card(me, devices, service.jobs.list(), time.time()))
+
+    @r.get("/devices/{name}")
+    async def device_detail(request: Request, name: str, live: str = ""):
+        d = get_device(name)
+        # Shown from what the poller knows, at once; ?live=1 waits for the machine (no JavaScript).
+        status = await live_status(d) if live == "1" else {"live": False}
         try:
             enroll_cmd, pubkey = keystore.authorize_command(d.key_id), keystore.public_key(d.key_id)
         except Exception as e:
             log.warning("key for %s unavailable: %s", d.name, type(e).__name__)
             enroll_cmd, pubkey = None, None
-        selfs = {x["name"] for x in await service.list_devices() if x["is_self"]}
-        return render(request, "device.html", wol_presets=PRESETS, d=d, is_self=d.name in selfs, dev_status=status, info=info,
-                      info_error=info_error, enroll_cmd=enroll_cmd, pubkey=pubkey,
-                      history=_history(d.name))
+        devices = await service.list_devices()
+        me = next((x for x in devices if x["name"] == d.name), None)
+        if me is None:
+            raise WebError(404, "No such device.")
+        asks = {a: present.ask_device(a, me, devices) for a in ("shutdown", "reboot", "wake-test", "delete",
+                                                               "ack-host-key")}
+        return render(request, "device.html", d=d, asks=asks,
+                      card=present.card(me, devices, service.jobs.list(), time.time()),
+                      others=[x for x in present.family(me, devices) if x["name"] != d.name],
+                      enroll_cmd=enroll_cmd, pubkey=pubkey, history=_history(d.name), **status)
 
     @r.get("/devices/{name}/edit")
     async def edit_page(request: Request, name: str):
@@ -511,14 +608,22 @@ def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
         form = await request.form()
         confirm = form.get("confirm") == "1"
         preset = str(form.get("preset") or (d.wol_method if action == "enable-wol" else "auto"))
-        if action == "enable-wol" and preset not in PRESETS:  # whitelist, checked before anything else
-            return result(request, f"enable WoL {d.name}", message="Unknown Wake-on-LAN preset.",
-                          ok=False, status=400)
-        if action == "enable-wol" and not confirm and not _is_hx(request):
-            return RedirectResponse(f"{confirm_url(action, d.name)}&preset={_q(preset)}", status_code=303)
-        if action in DEVICE_CONFIRM_ACTIONS and not confirm and not _is_hx(request):
-            # no JavaScript means no hx-confirm dialog ran: confirm on the server-rendered page
-            return RedirectResponse(confirm_url(action, d.name), status_code=303)
+        title = f"{action} {d.name}"
+        url = confirm_url(action, d.name)
+        if action == "enable-wol":
+            if preset not in PRESETS:                # whitelist, checked before anything else
+                message = "Unknown Wake-on-LAN preset."
+                return (JSONResponse({"error": message}, 400) if _wants_json(request) else
+                        result(request, title, message=message, ok=False, status=400))
+            url += f"&preset={_q(preset)}"
+        if action in DEVICE_CONFIRM_ACTIONS and not confirm:
+            devices = await service.list_devices()
+            me = next(x for x in devices if x["name"] == d.name)
+            return needs_confirm(request, title, url, present.ask_device(action, me, devices)["warn"])
+        if action in JOB_ACTIONS and _wants_json(request):
+            options = {"preset": preset} if action == "enable-wol" else (
+                {"confirm": True} if action in ("shutdown", "reboot", "switch-os") else {})
+            return await start_job(title, action, d.name, **options)
         if action == "wake":
             return await run_action(request, f"wake {d.name}", service.wake(d.name, caller=CALLER))
         if action == "shutdown":
@@ -529,6 +634,9 @@ def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
             return await run_action(request, f"reboot {d.name}",
                                     service.reboot(d.name, caller=CALLER, confirm=confirm),
                                     confirm_url=confirm_url("reboot", d.name))
+        if action == "switch-os":
+            return await run_action(request, f"switch to {d.label}",
+                                    service.switch_os(d.name, caller=CALLER, confirm=confirm))
         if action == "wol-check":
             return await run_action(request, f"WoL check {d.name}", service.wake_check(d.name, caller=CALLER))
         if action == "enable-wol":
@@ -541,10 +649,13 @@ def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
                 await service.acknowledge_host_key(d.name, caller=CALLER)
                 return None
             resp = await run_action(request, f"acknowledge host key {d.name}", ack())
-            if resp.status_code == 200:
-                return result(request, f"acknowledge host key {d.name}",
-                              message="Host key pin cleared; the next connection pins the new key.")
-            return resp
+            ok = resp.status_code == 200
+            message = "Host key pin cleared; the next connection pins the new key."
+            if _wants_json(request):
+                return JSONResponse({"message": message} if ok else
+                                    {"error": "The host key could not be accepted. See the server logs."},
+                                    resp.status_code)
+            return result(request, f"acknowledge host key {d.name}", message=message) if ok else resp
         if action == "enroll":
             return await enroll(request, d, form)
         if action == "delete":
@@ -553,8 +664,8 @@ def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
             except UnknownDevice:
                 raise WebError(404, "No such device.") from None
             _audit("device_delete", d.name, "ok")
-            if _is_hx(request):
-                return Response(status_code=200, headers={"HX-Redirect": "/"})
+            if _wants_json(request):
+                return JSONResponse({"message": f"Removed {d.name}.", "goto": ""})
             return RedirectResponse("/", status_code=303)
         # edit
         try:
@@ -656,9 +767,8 @@ def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
             auth.set_password(new)   # rotates the session secret: all sessions end
             _audit("change_password", "ui", "ok")
             sess = auth.new_session()
-            html = env.get_template("settings.html").render(
-                csrf=auth.csrf_token("s:" + sess), authed=True,
-                pw_message="Password changed. Other sessions were signed out.", **settings_ctx())
+            html = page(request, "settings.html", auth.csrf_token("s:" + sess), True,
+                        pw_message="Password changed. Other sessions were signed out.", **settings_ctx())
             resp = HTMLResponse(html, headers={"cache-control": "no-store"})
             _cookie(resp, request, SESSION_COOKIE, sess, SESSION_MAX_AGE)
             return resp
@@ -677,12 +787,16 @@ def mount_web(app: FastAPI, service, auth, *, keystore, runner, settings) -> Non
 
     @app.exception_handler(LoginRequired)
     async def _login_required(request: Request, exc: LoginRequired):
+        if _wants_json(request):
+            return JSONResponse({"error": "Your session has ended. Log in again."}, 401)
         if _is_hx(request):
             return Response(status_code=401, headers={"HX-Redirect": "/login"})
         return RedirectResponse("/login", status_code=303)
 
     @app.exception_handler(WebError)
     async def _web_error(request: Request, exc: WebError):
+        if _wants_json(request):
+            return JSONResponse({"error": exc.message}, exc.status)
         if _is_hx(request):
             return render(request, "_result.html", exc.status, title="Error", results=None,
                           message=exc.message, ok=False, confirm_url=None)
