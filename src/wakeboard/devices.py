@@ -27,6 +27,13 @@ NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 RESERVED_NAMES = {"all", "new"}
 
 
+# boot_entry is compared with firmware boot entry names; it never reaches a command line, and
+# characters that mean something to a shell are refused anyway.
+MAX_OS_LABEL = 32
+MAX_BOOT_ENTRY = 128
+_BOOT_ENTRY_BAD = set("'\"`$\\")
+
+
 def valid_name(name) -> bool:
     return isinstance(name, str) and NAME_RE.fullmatch(name) is not None \
         and name.lower() not in RESERVED_NAMES
@@ -52,6 +59,9 @@ class Device:
     host_key_ack: bool = False
     wake_test_result: str | None = None
     wake_test_at: float | None = None
+    machine: str = ""     # devices with the same machine are the systems of one dual-boot computer
+    os_label: str = ""    # display name of this system
+    boot_entry: str = ""  # description of the firmware boot entry that starts this system
     id: str | None = None
 
     def __post_init__(self):
@@ -73,18 +83,39 @@ class Device:
         if any("," in g for g in groups):
             raise ValueError("group names must not contain commas")
         self.groups = [g for g in groups if g]
+        self.machine, self.os_label, self.boot_entry = (
+            (v or "").strip() for v in (self.machine, self.os_label, self.boot_entry))
+        if self.machine and not NAME_RE.fullmatch(self.machine):
+            raise ValueError("invalid machine name (use 1-64 letters, digits, '.', '_' or '-', "
+                             "starting with a letter or digit)")
+        if len(self.os_label) > MAX_OS_LABEL or not self.os_label.isprintable():
+            raise ValueError(f"invalid OS label (at most {MAX_OS_LABEL} printable characters)")
+        if (len(self.boot_entry) > MAX_BOOT_ENTRY or not self.boot_entry.isprintable()
+                or _BOOT_ENTRY_BAD & set(self.boot_entry)):
+            raise ValueError(f"invalid boot entry (at most {MAX_BOOT_ENTRY} printable characters, "
+                             "no quotes, backslash, backtick or $)")
+
+    @property
+    def label(self) -> str:
+        """What to call this system in messages."""
+        return self.os_label or self.name
+
+
+def siblings(device: Device, devices: list[Device]) -> list[Device]:
+    """The other systems of the same dual-boot machine."""
+    return [d for d in devices if device.machine and d.machine == device.machine and d.name != device.name]
 
 
 _COLS = ["name", "host", "ssh_user", "ssh_port", "mac", "broadcast", "type", "groups",
          "key_id", "allow_run_command", "shutdown_mode", "notes", "bios_verified", "is_self", "host_key_ack",
-         "wake_test_result", "wake_test_at", "wol_method"]
+         "wake_test_result", "wake_test_at", "wol_method", "machine", "os_label", "boot_entry"]
 
 
 def _values(d: Device) -> list:
     return [d.name, d.host, d.ssh_user, d.ssh_port, d.mac, d.broadcast, d.type,
             ",".join(d.groups), d.key_id, int(d.allow_run_command), d.shutdown_mode,
             d.notes, int(d.bios_verified), int(d.is_self), int(d.host_key_ack),
-            d.wake_test_result, d.wake_test_at, d.wol_method]
+            d.wake_test_result, d.wake_test_at, d.wol_method, d.machine, d.os_label, d.boot_entry]
 
 
 def _row(r: sqlite3.Row) -> Device:
@@ -95,7 +126,8 @@ def _row(r: sqlite3.Row) -> Device:
         allow_run_command=bool(r["allow_run_command"]), shutdown_mode=r["shutdown_mode"],
         notes=r["notes"], bios_verified=bool(r["bios_verified"]),
         is_self=bool(r["is_self"]), host_key_ack=bool(r["host_key_ack"]),
-        wake_test_result=r["wake_test_result"], wake_test_at=r["wake_test_at"], wol_method=r["wol_method"] or "auto", id=r["id"],
+        wake_test_result=r["wake_test_result"], wake_test_at=r["wake_test_at"], wol_method=r["wol_method"] or "auto",
+        machine=r["machine"], os_label=r["os_label"], boot_entry=r["boot_entry"], id=r["id"],
     )
 
 

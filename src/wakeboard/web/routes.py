@@ -183,6 +183,9 @@ def _parse_device(form, existing: Device | None) -> Device:
             mac = normalize_mac(mac)
         except ValueError:
             raise FormError("Invalid MAC address: use the form aa:bb:cc:dd:ee:ff.") from None
+    # A form without these fields (a page loaded before an upgrade) keeps the stored values.
+    dual = {k: f(k) if k in form or existing is None else getattr(existing, k)
+            for k in ("machine", "os_label", "boot_entry")}
     keep = {}
     if existing is not None:
         keep = {"id": existing.id, "key_id": existing.key_id, "host_key_ack": existing.host_key_ack,
@@ -192,7 +195,7 @@ def _parse_device(form, existing: Device | None) -> Device:
                       type=dtype, groups=groups, shutdown_mode=mode, notes=notes, wol_method=wol_method,
                       allow_run_command=form.get("allow_run_command") == "1",
                       bios_verified=form.get("bios_verified") == "1",
-                      is_self=form.get("is_self") == "1", **keep)
+                      is_self=form.get("is_self") == "1", **dual, **keep)
     except ValueError as e:
         raise FormError(f"Invalid device: {str(e)[:200]}") from None
 
@@ -494,7 +497,8 @@ def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
         d = get_device(name)
         form = {"name": d.name, "host": d.host, "ssh_user": d.ssh_user, "ssh_port": d.ssh_port,
                 "mac": d.mac or "", "broadcast": d.broadcast or "", "type": d.type,
-                "groups": ", ".join(d.groups), "shutdown_mode": d.shutdown_mode, "wol_method": d.wol_method, "notes": d.notes, "wol_method": d.wol_method,
+                "groups": ", ".join(d.groups), "shutdown_mode": d.shutdown_mode, "wol_method": d.wol_method, "notes": d.notes,
+                "machine": d.machine, "os_label": d.os_label, "boot_entry": d.boot_entry,
                 "allow_run_command": "1" if d.allow_run_command else "",
                 "bios_verified": "1" if d.bios_verified else "", "is_self": "1" if d.is_self else ""}
         return render(request, "device_form.html", device=d, form=form, editing=True)

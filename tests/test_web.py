@@ -723,3 +723,24 @@ def test_enable_wol_defaults_to_saved_method(authed):
     d = authed["repo"].get("pve1"); d.wol_method = "ifupdown"; authed["repo"].update(d)
     r = post(authed, "/devices/pve1/enable-wol", {"confirm": "1"})
     assert r.status_code == 200 and calls == [("pve1", "ifupdown")]
+
+
+def test_dual_boot_fields_saved_validated_and_never_wiped(authed):
+    c, repo = authed["client"], authed["repo"]
+    base = {"name": "pve2", "host": "192.0.2.2", "ssh_user": "root", "ssh_port": "22", "type": "linux"}
+    dual = {"machine": "desk", "os_label": "Example OS", "boot_entry": "example os"}
+    def stored():
+        d = repo.get("pve2")
+        return {"machine": d.machine, "os_label": d.os_label, "boot_entry": d.boot_entry}
+    assert post(authed, "/devices/pve2/edit", {**base, **dual}, follow_redirects=False).status_code == 303
+    assert stored() == dual
+    page = c.get("/devices/pve2/edit").text
+    for k, v in dual.items():
+        assert re.search(rf'name="{k}" value="{v}"', page), k
+    assert post(authed, "/devices/pve2/edit", base, follow_redirects=False).status_code == 303
+    assert stored() == dual            # a form without the fields keeps them
+    r = post(authed, "/devices/pve2/edit", {**base, **dual, "boot_entry": "a`b"})
+    assert r.status_code == 400 and "boot entry" in r.text and stored() == dual
+    blank = dict.fromkeys(dual, "")
+    assert post(authed, "/devices/pve2/edit", {**base, **blank}, follow_redirects=False).status_code == 303
+    assert stored() == blank           # an emptied field is cleared

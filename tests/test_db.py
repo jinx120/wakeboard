@@ -37,3 +37,23 @@ def test_migration_adds_wol_method_keeping_data(tmp_path):
     assert row["name"] == "old" and row["type"] == "proxmox" and row["wol_method"] == "auto"
     from wakeboard.devices import DeviceRepo
     assert DeviceRepo(c).get("old").wol_method == "auto"
+
+
+def test_migration_adds_dual_boot_fields_keeping_data(tmp_path):
+    import sqlite3
+    from wakeboard.devices import DeviceRepo
+    path = tmp_path / "old.db"
+    raw = sqlite3.connect(path)
+    for m in MIGRATIONS[:3]:       # the schema before the dual-boot fields existed
+        raw.executescript(m)
+    raw.execute("PRAGMA user_version = 3")
+    raw.execute("INSERT INTO devices (id, name, host, ssh_user, type, shutdown_mode, wol_method) "
+                "VALUES ('1','old','192.0.2.1','root','linux','plain','ifupdown')")
+    raw.commit(); raw.close()
+    repo = DeviceRepo(connect(path))
+    d = repo.get("old")
+    assert (d.machine, d.os_label, d.boot_entry, d.wol_method) == ("", "", "", "ifupdown")
+    d.machine, d.os_label, d.boot_entry = "desk", "Example OS", "example os"
+    repo.update(d)
+    d = repo.get("old")
+    assert (d.machine, d.os_label, d.boot_entry) == ("desk", "Example OS", "example os")

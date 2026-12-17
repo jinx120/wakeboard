@@ -39,6 +39,11 @@ MIGRATIONS: list[str] = [
     ALTER TABLE devices ADD COLUMN wake_test_at REAL;
     """,
     "ALTER TABLE devices ADD COLUMN wol_method TEXT NOT NULL DEFAULT 'auto';",
+    """
+    ALTER TABLE devices ADD COLUMN machine TEXT NOT NULL DEFAULT '';
+    ALTER TABLE devices ADD COLUMN os_label TEXT NOT NULL DEFAULT '';
+    ALTER TABLE devices ADD COLUMN boot_entry TEXT NOT NULL DEFAULT '';
+    """,
 ]
 
 

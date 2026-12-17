@@ -132,3 +132,26 @@ def test_wol_method_validated_and_persisted(tmp_path):
     assert repo.get("x").wol_method == "windows"
     d = repo.get("x"); d.wol_method = "ifupdown"; repo.update(d)
     assert repo.get("x").wol_method == "ifupdown"
+
+
+@pytest.mark.parametrize("kw", [
+    {"machine": "has space"}, {"machine": "a/b"}, {"machine": "x" * 65}, {"machine": "a\nb"},
+    {"os_label": "x" * 33}, {"os_label": "a\x07b"}, {"os_label": "a\nb"},
+    {"boot_entry": "x" * 129}, {"boot_entry": "a'b"}, {"boot_entry": 'a"b'}, {"boot_entry": "a`b"},
+    {"boot_entry": "a$b"}, {"boot_entry": "a\\b"}, {"boot_entry": "a\nb"}, {"boot_entry": "a\tb"}])
+def test_dual_boot_fields_are_validated(kw):
+    with pytest.raises(ValueError):
+        Device(name="a", host="192.0.2.1", **kw)
+
+
+def test_dual_boot_fields_roundtrip_label_and_siblings(conn):
+    from wakeboard.devices import siblings
+    repo = DeviceRepo(conn)
+    repo.add(Device(name="a", host="192.0.2.1", machine="desk", os_label="Example OS", boot_entry=" example (v2) "))
+    repo.add(Device(name="b", host="192.0.2.2", machine="desk"))
+    repo.add(Device(name="c", host="192.0.2.3"))
+    repo.add(Device(name="d", host="192.0.2.4"))
+    a, b, c, _ = repo.list()
+    assert a.boot_entry == "example (v2)" and a.label == "Example OS" and b.label == "b"
+    assert [d.name for d in siblings(a, repo.list())] == ["b"]
+    assert siblings(c, repo.list()) == []      # no machine is not a shared machine

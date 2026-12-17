@@ -37,6 +37,11 @@
     <label>Broadcast address (optional)
       <input name="broadcast" value="{{ form.broadcast or '' }}" placeholder="192.168.1.255"></label>
     <label>Groups (comma separated) <input name="groups" value="{{ form.groups or '' }}"></label>
+    <label>Dual boot: machine name (the same on every system of one computer)
+      <input name="machine" value="{{ form.machine or '' }}" maxlength="64"></label>
+    <label>Dual boot: system label <input name="os_label" value="{{ form.os_label or '' }}" maxlength="32"></label>
+    <label>Dual boot: firmware boot entry that starts this system
+      <input name="boot_entry" value="{{ form.boot_entry or '' }}" maxlength="128"></label>
     <label>Notes <textarea name="notes" rows="3" maxlength="2000">{{ form.notes or '' }}</textarea></label>
     <label class="check"><input type="checkbox" name="allow_run_command" value="1"{% if form.allow_run_command == "1" %} checked{% endif %}> Allow run_command (MCP/API)</label>
     <label class="check"><input type="checkbox" name="bios_verified" value="1"{% if form.bios_verified == "1" %} checked{% endif %}> Wake-on-LAN enabled in BIOS</label>
