@@ -16,6 +16,7 @@ from wakeboard.auth import MIN_PASSWORD, AuthStore
 from wakeboard.config import Settings
 from wakeboard.db import connect
 from wakeboard.mcp_server import build_mcp
+from wakeboard.oauth import OAuthProvider, oauth_routes
 from wakeboard.devices import DeviceRepo
 from wakeboard.service import LockedAudit, LockedRepo, Service, host_key_ack_clearer
 from wakeboard.ssh import SshRunner
@@ -38,7 +39,7 @@ class PathTokenApp:
         token = (scope.get("path_params") or {}).get("token", "")
         headers = [(k, v) for k, v in scope["headers"] if k != b"authorization"]
         headers.append((b"authorization", b"Bearer " + token.encode("latin-1", "ignore")))
-        await self.inner(dict(scope, headers=headers), receive, send)
+        await self.inner(dict(scope, headers=headers, wakeboard_path_token=True), receive, send)
 
 
 def mount_mcp(app: FastAPI, mcp_app, base: str = "") -> None:
@@ -57,8 +58,10 @@ def mount_mcp(app: FastAPI, mcp_app, base: str = "") -> None:
 
 def mount_extras(app: FastAPI, service: Service, auth: AuthStore) -> None:
     """Plug-in point for the MCP server (/mcp) and the web UI."""
-    mount_mcp(app, build_mcp(service, auth), app.state.settings.base_path)
-    mount_web(app, service, auth, keystore=app.state.keystore, runner=app.state.runner,
+    oauth = OAuthProvider(auth)
+    mount_mcp(app, build_mcp(service, auth, oauth), app.state.settings.base_path)
+    app.router.routes.extend(oauth_routes(oauth, normalize(app.state.settings.base_path)))
+    mount_web(app, service, auth, oauth=oauth, keystore=app.state.keystore, runner=app.state.runner,
               settings=app.state.settings)
 
 
@@ -107,7 +110,7 @@ def create_app(settings: Settings | None = None, *, prober=None, poller: Poller 
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
-    # No docs/OpenAPI routes: /healthz is the only unauthenticated endpoint.
+    # No docs/OpenAPI routes: /healthz and the OAuth sign-in endpoints are the only public ones.
     app = FastAPI(title="Wakeboard", lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings = settings

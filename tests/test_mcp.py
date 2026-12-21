@@ -17,6 +17,7 @@ from wakeboard.config import Settings
 from wakeboard.devices import Device, DeviceRepo
 from wakeboard.mcp_server import build_mcp
 from wakeboard.service import Service
+from wakeboard.ssh import RunResult
 from wakeboard.status import Info
 
 from test_service import FakeActions, FakeProber, FakeRunner
@@ -24,8 +25,10 @@ from test_service import FakeActions, FakeProber, FakeRunner
 INFO = Info(uptime_s=42, load1=0.1, mem_used_pct=5.0, disk_root_pct=7.0, cpu_temp_c=40.0,
             kernel="6.8", pve_version="8.2", vms_running=1, cts_running=0, fetched_at=1.0)
 
-TOOLS = {"list_devices", "device_status", "wake", "shutdown", "reboot", "switch_os", "wake_check", "run_command"}
+TOOLS = {"list_devices", "device_status", "wake", "shutdown", "reboot", "switch_os", "wake_check", "run_command",
+         "handoff", "handoff_status", "handoff_reply"}
 BASE = "http://wakeboard.lan:8080"
+POINTER = f'Bearer resource_metadata="{BASE}/.well-known/oauth-protected-resource"'
 
 
 @pytest.fixture
@@ -122,7 +125,7 @@ async def test_mcp_base_path_alias(env):
         for path in ("/wakeboard/mcp", "/wakeboard/mcp/", "/mcp", "/mcp/"):
             r = await http.post(path, json=INIT, headers=ACCEPT)
             assert r.status_code == 401, path
-            assert r.headers["www-authenticate"] == "Bearer"
+            assert r.headers["www-authenticate"] == POINTER
         ok = await http.post("/wakeboard/mcp", json=INIT,
                              headers={**ACCEPT, "Authorization": f"Bearer {env['token']}"})
         assert ok.status_code == 200
@@ -160,7 +163,7 @@ async def test_mcp_rejects_missing_token(env):
         sub = await http.post("/mcp/", json=INIT, headers=ACCEPT)
     for r in (missing, wrong, basic, empty, get, sub):
         assert r.status_code == 401, r
-        assert r.headers["www-authenticate"] == "Bearer"
+        assert r.headers["www-authenticate"] == POINTER
         assert r.headers["content-type"].startswith("application/json")
         assert r.json() == missing.json() == {"detail": "unauthorized"}
         assert "mcp-session-id" not in r.headers
@@ -319,3 +322,33 @@ async def test_switch_os_tool(env):
         tool = next(t for t in (await c.list_tools()).tools if t.name == "switch_os")
         assert "never set confirm=true on your own" in tool.description
     assert env["actions"].calls == [("switch_os", "win", {"siblings": ["lin"]})]
+
+
+async def test_handoff_tools(env):
+    runner = env["runner"]
+    runner.result = RunResult('{"name": "esp32-mic", "started": true}', "", 0)
+    brief = "# Brief\n'; rm -rf ~ #\n$(reboot)\n"
+    async with mcp_client(env) as c:
+        # pve1 has run_command off: handoff needs only sesctl on the device
+        r = await c.call_tool("handoff", {"target": "pve1", "name": "esp32-mic", "markdown": brief})
+        assert not r.is_error and json.loads(text(r))["started"] is True
+        assert runner.calls[-1] == ("pve1", "~/.local/share/sesctl/bin/sesctl handoff esp32-mic")
+        assert runner.stdin == brief                       # the text never reaches the command line
+        await c.call_tool("handoff_status", {"target": "pve1"})
+        assert runner.calls[-1][1].endswith("sesctl handoff-status")
+        await c.call_tool("handoff_reply", {"target": "pve1", "name": "esp32-mic", "message": "use Wi-Fi"})
+        assert runner.calls[-1][1].endswith("sesctl handoff-reply esp32-mic") and runner.stdin == "use Wi-Fi"
+        n = len(runner.calls)
+        for bad in ({"name": "a;reboot"}, {"name": "../x"}, {"name": "A"}, {"name": "x\n"}, {"target": "pi"},
+                    {"target": "all"}, {"target": "nope"}, {"markdown": " "}, {"markdown": "x" * 60_001}):
+            r = await c.call_tool("handoff", {"target": "pve1", "name": "ok", "markdown": "x", **bad})
+            assert r.is_error, bad
+        assert len(runner.calls) == n
+        for res, want in ((RunResult("", "bash: no such file", 127), "not installed"),
+                          (RunResult("", "usage: sesctl status|...", 2), "too old"),
+                          (RunResult("", "sesctl: Claude is showing a permission question", 1), "permission question")):
+            runner.result = res
+            r = await c.call_tool("handoff", {"target": "pve1", "name": "ok", "markdown": "x"})
+            assert r.is_error and want in text(r)
+    log = json.dumps(env["audit"].list())
+    assert "esp32-mic (" in log and "rm -rf" not in log and "use Wi-Fi" not in log

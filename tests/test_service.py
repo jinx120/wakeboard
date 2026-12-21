@@ -48,8 +48,9 @@ class FakeRunner:
         self.exc: Exception | None = None
         self.acked: list[str] = []
 
-    async def run(self, device, cmd, timeout=30):
+    async def run(self, device, cmd, timeout=30, stdin=None):
         self.calls.append((device.name, cmd))
+        self.stdin = stdin
         if self.exc:
             raise self.exc
         return self.result

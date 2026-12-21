@@ -83,7 +83,7 @@ curl -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
 Endpoints: `GET /devices`, `GET /devices/{target}/status`, `POST /wake`, `/shutdown`,
 `/reboot`, `/switch_os`, `/wake_check`, `/run_command`. Bodies are `{"target": ..., "confirm": bool,
 "mode": ...}`. A target is a device name, a group name, or `all`.
-`GET /healthz` is the only unauthenticated endpoint.
+`GET /healthz` and the OAuth sign-in endpoints are the only ones open without a login.
 
 ## Adding a device
 
@@ -173,9 +173,10 @@ address and the per-IP login lockout applies to each one separately. Clients on 
 cannot spoof the header. Any local process on the Wakeboard host can, so do not run
 untrusted software there.
 
-> **Do not use `tailscale funnel`.** Funnel publishes the service to the whole internet.
-> Wakeboard can power off your machines, and its only protection is a password and a
-> token. Keep it on the tailnet (or LAN) only.
+> **`tailscale funnel` puts Wakeboard on the whole internet.** Claude's connectors need that, since they
+> connect from Anthropic's servers. If you use it, choose a long, unique password: it is what protects
+> your machines (5 wrong tries lock an address out for 15 minutes). Leave "Allow run_command" off wherever
+> you do not need it. Without a connector, stay on the tailnet.
 
 ### Serving under a path prefix
 
@@ -217,21 +218,43 @@ over MCP it is the `switch_os` tool. Both refuse without `confirm`.
 
 ## MCP connection
 
-With an API token (Settings → Rotate token):
+### Claude (web, phone, desktop)
+
+1. In Claude, add a custom connector with the URL `https://<host>/mcp` (`https://<host>/wakeboard/mcp` under
+   that prefix). Leave the OAuth client fields empty.
+2. Press **Connect**. Wakeboard asks for its password and sends you back to Claude.
+
+Sign-ins renew themselves and end after 90 days without use. **Settings → Connected apps** lists them and signs
+them out; changing the password does too. Only Claude's own callback address and apps on your own computer can
+be connected.
+
+This is OAuth 2.1 with PKCE and dynamic client registration. All of it is served under the base path, and the first
+`401` tells the client where, so `--set-path /wakeboard` is enough. If a client insists on the root of the host, also
+forward `/.well-known` to `http://127.0.0.1:8080/.well-known`.
+
+### With the API token
+
+For clients that can send a header (Settings → Rotate token):
 
 ```sh
 claude mcp add --transport http wakeboard https://<host>/mcp --header "Authorization: Bearer <token>"
 ```
 
-Tools: `list_devices`, `device_status`, `wake`, `shutdown`, `reboot`, `switch_os`, `wake_check`,
-`run_command` (only on devices with "Allow run_command" enabled).
+`{base}/mcp/<API token>` is still accepted, for clients that can do neither. The secret then sits in the URL (proxy
+logs, connector settings), so prefer signing in. After moving a connector from this to signing in, create a new token
+to switch the old URL off.
 
-### Token in the URL (claude.ai connectors)
+### Tools
 
-claude.ai custom connectors cannot send an `Authorization` header, so
-`{base}/mcp/<API token>` is accepted too and treated exactly like a bearer header. The
-secret then lives in the URL (proxy and access logs, connector config), so rotate the
-token if it leaks. Prefer the header form wherever the client supports it.
+`list_devices`, `device_status`, `wake`, `shutdown`, `reboot`, `switch_os`, `wake_check`, `run_command` (only on devices
+with "Allow run_command" enabled), and `handoff`, `handoff_status`, `handoff_reply`.
+
+### Handing work to Claude Code
+
+`handoff` saves a markdown brief on a device and starts a new Claude Code session on it, in its own tmux window with
+Remote Control on. `handoff_status` reads its report and screen, and `handoff_reply` types a message into it. The device
+needs [sesctl](https://github.com/jinx120/sesctl) installed for its SSH user, and nothing else: "Allow run_command" can
+stay off. Briefs and messages are passed on stdin and only their length is audited.
 
 ## Safety model
 

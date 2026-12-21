@@ -24,6 +24,7 @@ from wakeboard.api import client_ip
 from wakeboard.auth import MIN_PASSWORD, SESSION_MAX_AGE, LockedOut
 from wakeboard.devices import (NAME_RE, RESERVED_NAMES, TYPE_ORDER, VALID_SHUTDOWN_MODES, VALID_TYPES, Device,
                                DuplicateDevice, UnknownDevice, valid_name)
+from wakeboard.oauth import OAuthProvider
 from wakeboard.service import (AuditUnavailable, ConfirmationRequired, InvalidRequest,
                                RunCommandDisabled)
 from wakeboard.ssh import ConnectFailed, EnrollmentFailed, HostKeyChanged
@@ -37,7 +38,7 @@ log = logging.getLogger(__name__)
 CALLER = "ui"
 SESSION_COOKIE = "wakeboard_session"
 ANON_COOKIE = "wakeboard_csrf"          # pre-login CSRF nonce (login / setup forms)
-PUBLIC_PATHS = {"/login", "/setup"}
+PUBLIC_PATHS = {"/login", "/setup", "/oauth/consent"}
 AUDIT_LIMIT = 200
 HISTORY_LIMIT = 50
 
@@ -237,7 +238,7 @@ def _enroll_reason(e: BaseException) -> str:
 
 # ---- the router --------------------------------------------------------------------
 
-def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
+def build_web_router(service, auth, *, keystore, runner, settings, oauth) -> APIRouter:
     env = _env()
     repo = service.repo
 
@@ -385,6 +386,48 @@ def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
         if not ok:
             return render(request, "login.html", 401, anon=anon, error="Incorrect password.")
         return login_response(request)
+
+    # -- OAuth sign-in for MCP clients: always asks for the password, even with a web session,
+    # so a link someone sends you can never connect an app by itself.
+
+    async def oauth_request(blob: str):
+        got = await oauth.pending(blob) if auth.password_set() else None
+        if got is None:
+            raise WebError(400, "This sign-in link is no longer valid. Go back to the app and connect again.")
+        return got
+
+    def consent_page(request: Request, blob: str, client, params, status: int = 200, **ctx) -> HTMLResponse:
+        u = params.redirect_uri
+        origin = f"{u.scheme}://{u.host}" + (f":{u.port}" if u.port not in (None, 80, 443) else "")
+        resp = render(request, "consent.html", status, anon=anon_nonce(request), blob=blob,
+                      app_name=(client.client_name or "An app")[:80], site=u.host,
+                      local=u.host in ("localhost", "127.0.0.1", "[::1]"), **ctx)
+        # browsers apply form-action to the redirect after the form too
+        resp.headers["content-security-policy"] = CSP.replace("form-action 'self'", f"form-action 'self' {origin}")
+        return resp
+
+    @r.get("/oauth/consent")
+    async def consent_get(request: Request):
+        blob = request.query_params.get("request", "")
+        client, params = await oauth_request(blob)
+        return consent_page(request, blob, client, params)
+
+    @r.post("/oauth/consent")
+    async def consent_post(request: Request):
+        form = await request.form()
+        blob = str(form.get("request", "") or "")
+        client, params = await oauth_request(blob)
+        if form.get("op") == "deny":
+            return RedirectResponse(oauth.deny(params), status_code=303)
+        try:
+            ok = await auth.check_password_async(str(form.get("password", "") or ""), client_ip(request))
+        except LockedOut as e:
+            return consent_page(request, blob, client, params, 429,
+                                error=f"Too many failed attempts. Try again in {e.retry_after} seconds.")
+        if not ok:
+            return consent_page(request, blob, client, params, 401, error="Incorrect password.")
+        _audit("oauth_sign_in", (client.client_name or "app")[:80], "ok")
+        return RedirectResponse(oauth.approve(client, params), status_code=303, headers={"cache-control": "no-store"})
 
     @r.get("/setup")
     async def setup_page(request: Request):
@@ -718,7 +761,7 @@ def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
             pubkey = keystore.public_key()
         except Exception:
             pubkey = None
-        return {"pubkey": pubkey, "settings": {
+        return {"pubkey": pubkey, "apps": oauth.apps(), "settings": {
             "poll_interval": settings.poll_interval, "wake_timeout": settings.wake_timeout,
             "guest_timeout": settings.guest_timeout, "shutdown_timeout": settings.shutdown_timeout}}
 
@@ -752,6 +795,10 @@ def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
             token = auth.rotate_token()
             _audit("rotate_token", "mcp", "ok")
             return render(request, "settings.html", new_token=token, **settings_ctx())
+        if op == "sign_out_apps":
+            oauth.sign_out()
+            _audit("oauth_sign_out", "all apps", "ok")
+            return render(request, "settings.html", **settings_ctx())
         if op == "password":
             new, new2 = str(form.get("new", "") or ""), str(form.get("confirm", "") or "")
             denied = await check_current(request, form, "pw_error")
@@ -765,10 +812,11 @@ def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
                 return render(request, "settings.html", 400, pw_error="New passwords do not match.",
                               **settings_ctx())
             auth.set_password(new)   # rotates the session secret: all sessions end
+            oauth.sign_out()
             _audit("change_password", "ui", "ok")
             sess = auth.new_session()
             html = page(request, "settings.html", auth.csrf_token("s:" + sess), True,
-                        pw_message="Password changed. Other sessions were signed out.", **settings_ctx())
+                        pw_message="Password changed. Other sessions were signed out, and so were connected apps.", **settings_ctx())
             resp = HTMLResponse(html, headers={"cache-control": "no-store"})
             _cookie(resp, request, SESSION_COOKIE, sess, SESSION_MAX_AGE)
             return resp
@@ -778,9 +826,10 @@ def build_web_router(service, auth, *, keystore, runner, settings) -> APIRouter:
     return r
 
 
-def mount_web(app: FastAPI, service, auth, *, keystore, runner, settings) -> None:
+def mount_web(app: FastAPI, service, auth, *, keystore, runner, settings, oauth=None) -> None:
     """Mount the web UI, its static files, error handlers and security headers."""
-    router = build_web_router(service, auth, keystore=keystore, runner=runner, settings=settings)
+    router = build_web_router(service, auth, keystore=keystore, runner=runner, settings=settings,
+                              oauth=oauth or OAuthProvider(auth))
     app.include_router(router)
     app.mount("/static", StaticFiles(directory=str(_HERE / "static")), name="static")
     render = router.render

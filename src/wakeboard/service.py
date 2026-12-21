@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import hashlib
 import ipaddress
+import json
 import logging
 import re
 import socket
@@ -32,6 +33,11 @@ log = logging.getLogger(__name__)
 MAX_OUTPUT = 64 * 1024        # per stream, characters
 MAX_CMD = 4096
 RUN_COMMAND_TIMEOUT = 120
+# handoffs: sesctl (github.com/jinx120/sesctl) on the device does the work, as the SSH user
+SESCTL = "~/.local/share/sesctl/bin/sesctl"
+HANDOFF_NAME = r"^[a-z0-9][a-z0-9-]{0,39}$"
+MAX_HANDOFF = 60_000          # characters; sesctl's own limit is 256 KiB, whatever the alphabet
+HANDOFF_TIMEOUT = 90
 SELF_CACHE_TTL = 60.0
 _AUDIT_MAX = 500
 _AUDIT_CMD = 120
@@ -786,6 +792,58 @@ class Service:
         self._audit(caller, d.name, "run_command",
                     f"{'ok' if r.exit == 0 else 'fail'}: exit {r.exit} | {shown}")
         return out
+
+    # -- handoffs to Claude Code
+
+    async def _sesctl(self, target: str, caller: str, action: str, command: str, name: str | None,
+                      stdin: str | None = None, note: str = "") -> dict | list:
+        """Run one fixed sesctl command. Only the checked name reaches the shell; text goes in on
+        stdin and is never written to the audit log."""
+        d = self._single(target, caller, action)
+        if d.name in await self._self_names(self.repo.list()):
+            self._audit(caller, d.name, action, "refused: self device")
+            raise InvalidRequest(f"{action} is refused on '{d.name}': it is the machine Wakeboard runs on "
+                                 f"(or hosts it)")
+        if name is not None and not re.fullmatch(HANDOFF_NAME, name):
+            self._audit(caller, d.name, action, "refused: invalid name")
+            raise InvalidRequest("name must be 1-40 characters: a-z, 0-9 and '-', starting with a letter or digit")
+        shown = f"{name or 'list'}{note}"
+        self._audit_attempt(caller, d.name, action, None, [d], shown)
+        try:
+            r = await self.runner.run(d, f"{SESCTL} {command}" + (f" {name}" if name else ""),
+                                      timeout=HANDOFF_TIMEOUT, stdin=stdin)
+        except Exception as e:
+            _log_failure(action, d.name, e)
+            self._audit(caller, d.name, action, f"fail: {_err(e)} | {shown}")
+            raise InvalidRequest(f"{action} on '{d.name}' failed: {_err(e)}") from None
+        if r.exit != 0:
+            why = r.stderr.strip()[-500:] or f"exit {r.exit}"
+            if r.exit in (126, 127):
+                why = f"sesctl is not installed for {d.ssh_user} on '{d.name}'"
+            elif "usage: sesctl" in why:
+                why = f"sesctl on '{d.name}' is too old for handoffs: update it"
+            self._audit(caller, d.name, action, f"fail: {why[:200]} | {shown}")
+            raise InvalidRequest(why)
+        self._audit(caller, d.name, action, f"ok | {shown}")
+        try:
+            return json.loads(r.stdout)
+        except ValueError:
+            raise InvalidRequest(f"sesctl on '{d.name}' sent an answer that could not be read") from None
+
+    async def handoff(self, target: str, name: str, markdown: str, caller: str) -> dict:
+        if not markdown.strip() or len(markdown) > MAX_HANDOFF:
+            raise InvalidRequest(f"markdown must be 1..{MAX_HANDOFF} characters")
+        return await self._sesctl(target, caller, "handoff", "handoff", name, markdown,
+                                  f" ({len(markdown)} characters)")
+
+    async def handoff_status(self, target: str, name: str | None, caller: str) -> dict | list:
+        return await self._sesctl(target, caller, "handoff_status", "handoff-status", name)
+
+    async def handoff_reply(self, target: str, name: str, message: str, caller: str) -> dict:
+        if not message.strip():
+            raise InvalidRequest("message is empty")
+        return await self._sesctl(target, caller, "handoff_reply", "handoff-reply", name, message,
+                                  f" ({len(message)} characters)")
 
     # -- host keys
 
