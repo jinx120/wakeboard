@@ -366,3 +366,11 @@ async def test_on_repin_error_does_not_break_connection(keystore, known_hosts, d
     await _pin_then_swap_and_ack(r, device, authorized)
     assert (await r.run(device, "true")).exit == 0
     assert device.host_key_ack is False
+
+
+async def test_run_sends_stdin(authorized, runner, device):
+    authorized.responses["save"] = Canned(b"ok")
+    authorized.stdin_for.add("save")
+    text = "# Brief\n" + "café ❯ " * 9000
+    r = await runner.run(device, "save", stdin=text)
+    assert r.stdout == "ok" and authorized.stdin.decode() == text

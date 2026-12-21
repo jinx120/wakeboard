@@ -61,6 +61,8 @@ class FakeSshServer:
     responses: dict = dc_field(default_factory=dict)
     shell_allowlist: set = dc_field(default_factory=set)
     commands: list = dc_field(default_factory=list)
+    stdin_for: set = dc_field(default_factory=set)   # commands whose stdin is read into `stdin`
+    stdin: bytes | None = None
     auth_log: list = dc_field(default_factory=list)
 
     @property
@@ -125,6 +127,8 @@ async def ssh_server(tmp_path):
     async def handle(process: asyncssh.SSHServerProcess):
         cmd = process.command or ""
         ctl.commands.append(cmd)
+        if cmd in ctl.stdin_for:
+            ctl.stdin = await process.stdin.read()
         canned = ctl.responses.get(cmd)
         if canned is None and cmd not in ctl.shell_allowlist:
             canned = Canned(b"", f"bash: {cmd.split()[0] if cmd.split() else cmd}: command not found\n".encode(), 127)

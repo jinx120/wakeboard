@@ -186,8 +186,8 @@ class SshRunner:
         return {"client_keys": [self.keystore.load_private(device.key_id)],
                 "password": None, "kbdint_auth": False, "preferred_auth": "publickey"}
 
-    async def run(self, device: Device, cmd: str, timeout: float = 30) -> RunResult:
-        """Run cmd. Connect-phase failures raise ConnectFailed (command never sent);
+    async def run(self, device: Device, cmd: str, timeout: float = 30, stdin: str | None = None) -> RunResult:
+        """Run cmd, with stdin sent to it if given. Connect-phase failures raise ConnectFailed (command never sent);
         errors after the session is open (e.g. ConnectionLost, TimeoutError) propagate as is."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
@@ -206,7 +206,8 @@ class SshRunner:
         async with conn:
             remaining = max(deadline - loop.time(), 0.001)
             try:
-                r = await asyncio.wait_for(conn.run(cmd, check=False, encoding=None), remaining)
+                extra = {} if stdin is None else {"input": stdin.encode()}
+                r = await asyncio.wait_for(conn.run(cmd, check=False, encoding=None, **extra), remaining)
             except asyncssh.ChannelOpenError as e:
                 raise ConnectFailed(f"opening session on {where} failed: {e}") from e
         return RunResult(stdout=_decode(r.stdout), stderr=_decode(r.stderr),

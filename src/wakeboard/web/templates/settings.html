@@ -22,6 +22,20 @@
 </section>
 
 <section class="block panel">
+  <h2>Connected apps</h2>
+  {% if apps %}
+  <p>Signed in with your password: {{ apps | join(", ") }}.</p>
+  <form method="post" action="/settings" class="stack">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="op" value="sign_out_apps">
+    <button type="submit" class="btn">Sign out all apps</button>
+  </form>
+  {% else %}
+  <p>None. In Claude, add a custom connector with this site's address followed by <code>/mcp</code>, then sign in with your password.</p>
+  {% endif %}
+</section>
+
+<section class="block panel">
   <h2>Password</h2>
   {% if pw_error %}<p class="msg bad" role="alert">{{ pw_error }}</p>{% endif %}
   {% if pw_message %}<p class="msg ok" role="status">{{ pw_message }}</p>{% endif %}
