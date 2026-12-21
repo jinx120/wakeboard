@@ -107,6 +107,17 @@ def test_info_cache_expires():
     assert c.get("a") is None
 
 
+def test_info_cache_keeps_the_last_numbers_a_while():
+    now = [100.0]
+    c = InfoCache(ttl=60, keep=600, clock=lambda: now[0])
+    i = parse_info(LINUX, False)
+    c.put("a", i)
+    now[0] = 200                       # stale, but still the newest numbers there are
+    assert c.get("a") is None and c.last("a") is i
+    now[0] = 700
+    assert c.last("a") is None
+
+
 class ByName:
     def __init__(self, up, boom=()):
         self.up, self.boom = up, boom

@@ -170,18 +170,30 @@ async def collect_info(runner, device: Device) -> Info:
 
 
 class InfoCache:
-    def __init__(self, ttl: float = 60, clock=time.monotonic):
-        self.ttl, self.clock = ttl, clock
+    """Numbers fetched from each machine. `get` gives them while fresh (`ttl`); `last` keeps
+    giving the newest ones for a while longer (`keep`), so a page can show them while new
+    ones are fetched instead of going blank."""
+
+    def __init__(self, ttl: float = 60, clock=time.monotonic, keep: float = 600):
+        self.ttl, self.clock, self.keep = ttl, clock, max(keep, ttl)
         self._d: dict[str, tuple[float, Info]] = {}
 
-    def get(self, name: str) -> Info | None:
+    def _entry(self, name: str) -> tuple[float, Info] | None:
         e = self._d.get(name)
-        if e is None:
-            return None
-        if self.clock() - e[0] >= self.ttl:
+        if e is not None and self.clock() - e[0] >= self.keep:
             del self._d[name]
             return None
+        return e
+
+    def get(self, name: str) -> Info | None:
+        e = self._entry(name)
+        if e is None or self.clock() - e[0] >= self.ttl:
+            return None
         return e[1]
+
+    def last(self, name: str) -> Info | None:
+        e = self._entry(name)
+        return e[1] if e else None
 
     def put(self, name: str, info: Info) -> None:
         self._d[name] = (self.clock(), info)

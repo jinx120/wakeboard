@@ -39,6 +39,9 @@ HANDOFF_NAME = r"^[a-z0-9][a-z0-9-]{0,39}$"
 MAX_HANDOFF = 60_000          # characters; sesctl's own limit is 256 KiB, whatever the alphabet
 HANDOFF_TIMEOUT = 90
 SELF_CACHE_TTL = 60.0
+INFO_TIMEOUT = 20             # one background fetch of a machine's numbers
+INFO_RETRY = 300              # after a failed fetch, wait this long before the next one
+INFO_CONCURRENCY = 4
 _AUDIT_MAX = 500
 _AUDIT_CMD = 120
 
@@ -342,6 +345,10 @@ class Service:
         self._wake_test = _wake_test
         self._clock = clock
         self._self_cache: tuple[float, frozenset, frozenset] | None = None
+        self._info_tasks: dict[str, asyncio.Task] = {}
+        self._info_failed: dict[str, float] = {}
+        self._info_gen: dict[str, int] = {}
+        self._info_sem: asyncio.Semaphore | None = None
 
     # -- self detection
 
@@ -438,6 +445,8 @@ class Service:
         """Show the outcome of an action at once instead of after the next poll."""
         self.state[d.name] = up
         self.info_cache.drop(d.name)  # uptime and friends are from before
+        self._info_gen[d.name] = self._info_gen.get(d.name, 0) + 1   # and so is a fetch under way
+        self._info_failed.pop(d.name, None)
 
     def _single(self, target: str, caller: str, action: str) -> Device:
         d = self.repo.get(target)
@@ -475,6 +484,8 @@ class Service:
     def _device_dict(self, d: Device, selfs: set[str], devices: list[Device]) -> dict:
         others = _siblings(d, devices)
         info = self.info_cache.get(d.name)
+        if info is None and self.state.get(d.name):
+            info = self.info_cache.last(d.name)   # a little old, and a new fetch may be under way
         return {
             "name": d.name, "host": d.host, "ssh_user": d.ssh_user, "ssh_port": d.ssh_port,
             "mac": d.mac, "broadcast": d.broadcast, "type": d.type, "groups": list(d.groups),
@@ -493,6 +504,44 @@ class Service:
         devices = self.repo.list()
         selfs = await self._self_names(devices)
         return [self._device_dict(d, selfs, devices) for d in devices]
+
+    def refresh_info(self) -> list[asyncio.Task]:
+        """Fetch new numbers, in the background, for every machine that is up and whose
+        numbers are stale. The dashboard calls this on each refresh, so its cards keep their
+        numbers without anyone opening each machine; nothing is fetched while no one looks.
+        Returns the fetches it started."""
+        now = self._clock()
+        started = []
+        for d in self.repo.list():
+            if self.state.get(d.name) is not True or d.name in self._info_tasks:
+                continue
+            if self.info_cache.get(d.name) is not None:
+                continue
+            failed = self._info_failed.get(d.name)
+            if failed is not None and now - failed < INFO_RETRY:
+                continue
+            t = asyncio.create_task(self._fetch_info(d, self._info_gen.get(d.name, 0)))
+            self._info_tasks[d.name] = t
+            t.add_done_callback(lambda _t, name=d.name: self._info_tasks.pop(name, None))
+            started.append(t)
+        return started
+
+    async def _fetch_info(self, d: Device, gen: int) -> None:
+        if self._info_sem is None:
+            self._info_sem = asyncio.Semaphore(INFO_CONCURRENCY)
+        async with self._info_sem:
+            try:
+                info = await asyncio.wait_for(self._collect_info(self.runner, d), INFO_TIMEOUT)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self._info_failed[d.name] = self._clock()
+                log.info("background info for %s failed: %s", d.name, _err(e))
+                return
+        if self._info_gen.get(d.name, 0) != gen:
+            return   # an action changed the machine meanwhile: these numbers are from before
+        self._info_failed.pop(d.name, None)
+        self.info_cache.put(d.name, info)
 
     async def device_status(self, target: str) -> dict:
         devices = resolve_targets(self.repo, target)

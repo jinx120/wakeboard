@@ -10,7 +10,7 @@ from wakeboard.service import (MAX_OUTPUT, ConfirmationRequired,
                                InvalidRequest, RunCommandDisabled, SelfTargetRefused, Service,
                                detect_self, host_key_ack_clearer)
 from wakeboard.ssh import ConnectFailed, HostKeyChanged, RunResult, SudoRequired
-from wakeboard.status import Info
+from wakeboard.status import Info, InfoCache
 from wakeboard.targets import NoDevices, UnknownTarget
 from wakeboard.wolcheck import WolReport
 
@@ -332,6 +332,65 @@ async def test_device_status_up_with_info_and_caches(repo, audit, actions, runne
     assert state["pve1"] is True
     listed = {d["name"]: d for d in await svc.list_devices()}
     assert listed["pve1"]["up"] is True and listed["pve1"]["info"]["kernel"] == "6.8"
+
+
+async def test_refresh_info_fetches_stale_up_machines_in_the_background(repo, audit, actions, runner):
+    calls = []
+
+    async def collect(r, d):
+        calls.append(d.name)
+        return INFO
+    state = {"pve1": True, "pve2": False}
+    svc = make_service(repo, audit, actions, runner, state=state, collect_info=collect)
+    await asyncio.gather(*svc.refresh_info())
+    assert calls == ["pve1"]                               # only machines that are up
+    listed = {d["name"]: d for d in await svc.list_devices()}
+    assert listed["pve1"]["info"]["uptime_s"] == 100 and listed["pve2"]["info"] is None
+    assert svc.refresh_info() == []                        # fresh: nothing to fetch
+
+
+async def test_list_devices_keeps_stale_numbers_while_up(repo, audit, actions, runner):
+    now = [0.0]
+    state = {"pve1": True}
+    svc = make_service(repo, audit, actions, runner, state=state,
+                       info_cache=InfoCache(ttl=60, clock=lambda: now[0]))
+    svc.info_cache.put("pve1", INFO)
+    now[0] = 120
+    listed = {d["name"]: d for d in await svc.list_devices()}
+    assert listed["pve1"]["info"]["uptime_s"] == 100      # shown until new ones arrive
+    state["pve1"] = False
+    listed = {d["name"]: d for d in await svc.list_devices()}
+    assert listed["pve1"]["info"] is None                  # not for a machine that is off
+
+
+async def test_refresh_info_backs_off_after_a_failure(repo, audit, actions, runner):
+    calls = []
+
+    async def collect(r, d):
+        calls.append(d.name)
+        raise ConnectFailed("refused")
+    now = [1000.0]
+    svc = make_service(repo, audit, actions, runner, state={"pve1": True}, collect_info=collect,
+                       clock=lambda: now[0])
+    await asyncio.gather(*svc.refresh_info())
+    assert svc.refresh_info() == [] and calls == ["pve1"]
+    now[0] += 301
+    await asyncio.gather(*svc.refresh_info())
+    assert calls == ["pve1", "pve1"]
+
+
+async def test_refresh_info_drops_numbers_an_action_made_old(repo, audit, actions, runner):
+    gate = asyncio.Event()
+
+    async def collect(r, d):
+        await gate.wait()
+        return INFO
+    svc = make_service(repo, audit, actions, runner, state={"pve1": True}, collect_info=collect)
+    tasks = svc.refresh_info()
+    svc._note_up(repo.get("pve1"), True)                   # e.g. it was restarted meanwhile
+    gate.set()
+    await asyncio.gather(*tasks)
+    assert svc.info_cache.last("pve1") is None
 
 
 async def test_device_status_degrades_to_unreachable(repo, audit, actions, runner):
