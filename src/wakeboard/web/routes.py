@@ -461,6 +461,7 @@ def build_web_router(service, auth, *, keystore, runner, settings, oauth) -> API
     # -- dashboard
 
     async def cards_ctx() -> dict:
+        service.refresh_info()   # stale numbers stay on the cards until the new ones arrive
         devices = await service.list_devices()
         groups = sorted({g for d in devices for g in d["groups"]}, key=str.lower)
         cards = present.cards(devices, service.jobs.list(), time.time())

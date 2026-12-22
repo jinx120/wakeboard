@@ -959,3 +959,22 @@ def test_static_app_files(env):
         assert r.status_code == 200 and r.content[:4] == b"\x89PNG"
     js = c.get("/static/app.js").text
     assert js.count("innerHTML") == 1                                  # the server-rendered fragment only
+
+
+def test_cards_fetch_their_own_numbers_and_keep_them(live):
+    """Regression: the cards showed numbers only after each machine's page was opened, and
+    lost them all a minute later. Now the dashboard fetches them itself and keeps showing
+    the last ones while new ones come in."""
+    c, svc = live["client"], live["svc"]
+    svc.state.update({"pve1": True, "pve2": True})
+    c.get("/partials/cards")                  # starts the fetches in the background
+    for _ in range(200):
+        html = c.get("/partials/cards").text
+        if html.count("<dt>Uptime</dt>") == 2:
+            break
+        time.sleep(0.01)
+    else:
+        raise AssertionError("the cards never got their numbers")
+    svc.info_cache.ttl = 0                    # every number is now stale
+    html = c.get("/partials/cards").text
+    assert html.count("<dt>Uptime</dt>") == 2 and "1d 1h" in html
