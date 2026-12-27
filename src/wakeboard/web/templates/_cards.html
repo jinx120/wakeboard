@@ -19,7 +19,7 @@
     {% if c.stats and c.state == "up" %}
     <dl class="stats">{% for k, v in c.stats %}<div><dt>{{ k }}</dt><dd>{{ v }}</dd></div>{% endfor %}</dl>
     {% endif %}
-    {{ m.job_row(c) }}
+    {{ m.job_row(c, csrf) }}
   </article>
 {% else %}
   <div class="empty" data-key="empty">

@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
+from wakeboard.actions import StageResult
 from wakeboard.audit import AuditLog
 from wakeboard.auth import AuthStore
 from wakeboard.config import Settings
@@ -25,7 +26,7 @@ from test_service import FakeActions, FakeProber, FakeRunner
 INFO = Info(uptime_s=42, load1=0.1, mem_used_pct=5.0, disk_root_pct=7.0, cpu_temp_c=40.0,
             kernel="6.8", pve_version="8.2", vms_running=1, cts_running=0, fetched_at=1.0)
 
-TOOLS = {"list_devices", "device_status", "wake", "shutdown", "reboot", "switch_os", "wake_check", "run_command",
+TOOLS = {"list_jobs", "cancel_job", "list_devices", "device_status", "wake", "shutdown", "reboot", "switch_os", "wake_check", "run_command",
          "handoff", "handoff_status", "handoff_reply"}
 BASE = "http://wakeboard.lan:8080"
 POINTER = f'Bearer resource_metadata="{BASE}/.well-known/oauth-protected-resource"'
@@ -352,3 +353,25 @@ async def test_handoff_tools(env):
             assert r.is_error and want in text(r)
     log = json.dumps(env["audit"].list())
     assert "esp32-mic (" in log and "rm -rf" not in log and "use Wi-Fi" not in log
+
+
+async def test_wake_over_mcp_is_a_job_that_can_be_cancelled(env):
+    async def slow(device, progress=None, siblings=()):
+        progress(StageResult("magic_packet", True, "3 packets"))
+        await asyncio.Event().wait()
+    env["actions"].wake = slow
+    async with mcp_client(env) as c:
+        waiting = asyncio.create_task(c.call_tool("wake", {"target": "pve1"}))
+        for _ in range(400):
+            if env["svc"].jobs.list() and env["svc"].jobs.list()[0]["stages"]:
+                break
+            await asyncio.sleep(0.005)
+        job = json.loads(text(await c.call_tool("list_jobs", {})))[0]
+        assert (job["state"], job["kind"], job["target"]) == ("running", "wake", "pve1")
+        out = json.loads(text(await c.call_tool("cancel_job", {"job_id": job["id"]})))
+        assert out["state"] == "cancelled" and out["cancelled_by"] == "mcp"
+        res = json.loads(text(await waiting))["pve1"]       # the caller that waited gets an answer
+        assert res["ok"] is False and "may still start" in res["error"]
+        for bad in (job["id"], "nope"):
+            r = await c.call_tool("cancel_job", {"job_id": bad})
+            assert r.is_error and ("already finished" in text(r) or "no such job" in text(r))

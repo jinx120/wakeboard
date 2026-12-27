@@ -138,3 +138,28 @@ def test_card_when_both_systems_answer_or_one_cannot_be_started():
     one[1]["switchable"] = False
     [c] = present.cards(one, [], 0)
     assert c["note"] == "Add a boot entry for Windows to switch to it."
+
+
+def test_cancelling_and_cancelled():
+    j = job("wake", "nas", [("magic_packet", True, "3 packets")], cancelled_by="ui")
+    v = present.job_view(j, [dev("nas", up=False)])
+    assert v["cancelling"] and (v["state"], v["now"]) == ("running", "Cancelling")
+    c = present.card(dev("nas", up=False), [dev("nas", up=False)], [j], 0)
+    assert c["job"]["cancelling"] and c["job"]["text"] == "Cancelling"
+
+
+def test_cancelled_bulk_counts_what_finished():
+    gone = {"ok": False, "cancelled": True, "stages": [], "error": "x", "note": "no wake signal was sent"}
+    j = job("wake", "lab", state="cancelled", devices=["a", "b"], error="cancelled by ui",
+            results={"a": {"ok": True, "stages": [], "error": None}, "b": gone})
+    v = present.job_view(j, [dev("a"), dev("b", up=False)])
+    assert v["title"] == "Waking 2 machines: cancelled" and v["now"] == "1 of 2 finished before that."
+    assert [p["state"] for p in v["parts"]] == ["ok", "cancelled"]
+    assert present.card(dev("b", up=False), [dev("b", up=False)], [j], 101)["job"] is None
+
+
+def test_a_refused_later_attempt_does_not_hide_the_running_job():
+    r = {"nas": {"ok": False, "error": None, "stages": [{"stage": "lock", "ok": False, "detail": "action in progress"}]}}
+    late, going = job("wake", "nas", (), "failed", results=r), {**job("wake", "nas"), "id": "j0"}
+    c = present.card(dev("nas", up=False), [dev("nas", up=False)], [late, going], 101)
+    assert c["job"]["id"] == "j0" and c["job"]["state"] == "running"

@@ -216,6 +216,19 @@ login. `bcdedit` output is read in its English form.
 Over REST it is `POST /api/v1/switch_os` with `{"target": "<device to start>", "confirm": true}`;
 over MCP it is the `switch_os` tool. Both refuse without `confirm`.
 
+## Cancelling an action
+
+Every running action has a **Cancel** button, in its popup and on the machine's card, whether it was started in the
+web UI, over REST or over MCP (there: `list_jobs` and `cancel_job`). The machine is free for another action right away.
+A bulk action is cancelled as a whole.
+
+Cancelling stops Wakeboard from waiting and from doing the later steps. It cannot take back a wake signal, shutdown or
+restart that was already sent, and the result says which of those applies. During a graceful Proxmox shutdown some guests
+may already be stopped while the host stays on. A cancelled OS switch clears the one-time boot entry, unless the restart
+may already have been sent.
+
+A REST or MCP client that disconnects does not stop its action; cancel it instead.
+
 ## MCP connection
 
 ### Claude (web, phone, desktop)
@@ -246,8 +259,8 @@ to switch the old URL off.
 
 ### Tools
 
-`list_devices`, `device_status`, `wake`, `shutdown`, `reboot`, `switch_os`, `wake_check`, `run_command` (only on devices
-with "Allow run_command" enabled), and `handoff`, `handoff_status`, `handoff_reply`.
+`list_devices`, `device_status`, `wake`, `shutdown`, `reboot`, `switch_os`, `wake_check`, `list_jobs`, `cancel_job`,
+`run_command` (only on devices with "Allow run_command" enabled), and `handoff`, `handoff_status`, `handoff_reply`.
 
 ### Handing work to Claude Code
 

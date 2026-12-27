@@ -202,7 +202,7 @@
       sessionStorage.setItem("wb-job", job.id);
       view = {
         now: el("p", "now"), bar: el("div", "bar"), fill: el("i"), time: el("p", "time"),
-        steps: el("div", "parts"), raw: el("details", "raw"), rawList: el("ul"), hint: el("p", "hint bg", "You can close this. It carries on in the background."),
+        steps: el("div", "parts"), raw: el("details", "raw"), rawList: el("ul"), hint: el("p", "hint bg", "You can close this, and it carries on in the background. Cancel stops Wakeboard from waiting and from doing the later steps. It cannot take back a signal or command that was already sent."),
         state: "", born: performance.now() - job.elapsed_s * 1000,
       };
       view.now.setAttribute("aria-live", "polite");
@@ -224,10 +224,16 @@
     const raw = v.parts.flatMap(p => p.steps.filter(s => s.detail).map(s => (v.parts.length > 1 ? p.title + ": " : "") + s.text + ": " + s.detail));
     view.raw.hidden = !raw.length;
     sync(view.rawList, raw, () => el("li"), (li, t) => setText(li, t));
-    if (view.state !== v.state) {
+    if (view.state !== v.state || view.cancelling !== v.cancelling) {
       const had = sheetActions.contains(document.activeElement);
       view.state = v.state;
+      view.cancelling = v.cancelling;
       sheetActions.replaceChildren(button(running ? "Hide" : v.state === "ok" ? "Done" : "Close", v.state === "ok" ? "main" : "", hideSheet));
+      if (running) {
+        const stop = button(v.cancelling ? "Cancelling" : "Cancel", "stop", () => { stop.disabled = true; cancelJob(job.id, stop); });
+        stop.disabled = v.cancelling;
+        sheetActions.append(stop);
+      }
       if (v.retry) sheetActions.append(button("Try again", "main", () => retry(v)));
       if (had || !running) sheetActions.firstChild.focus();
     }
@@ -256,7 +262,7 @@
       list.hidden = many;
       if (many) {
         head.className = "parthead " + p.state;
-        mark(head, p.state === "running" ? "now" : p.state === "ok" ? "done" : "failed", p.title, p.now);
+        mark(head, { running: "now", ok: "done" }[p.state] || p.state, p.title, p.now);
       } else {
         sync(list, p.steps, () => el("li"), (li, s) => {
           if (li.className !== s.state) li.className = s.state;
@@ -269,9 +275,9 @@
     if (n.dataset.mark !== state) {
       n.dataset.mark = state;
       const m = el("span", "mark");
-      if (state === "done" || state === "failed") m.append(icon(state === "done" ? "check" : "cross"));
+      if (state === "done" || state === "failed" || state === "cancelled") m.append(icon(state === "done" ? "check" : "cross"));
       else if (state === "now") m.append(el("span", "spin"));
-      n.replaceChildren(m, el("span", "t"), el("span", "sr", { done: " (done)", failed: " (failed)", now: " (in progress)", todo: "" }[state]));
+      n.replaceChildren(m, el("span", "t"), el("span", "sr", { done: " (done)", failed: " (failed)", cancelled: " (cancelled)", now: " (in progress)", todo: "" }[state]));
     }
     const t = n.children[1];
     if (note == null) setText(t, text);
@@ -306,6 +312,7 @@
     for (const id of [...running]) {
       try {
         const { status, data } = await getJSON("jobs/" + encodeURIComponent(id));
+        if (!running.has(id)) continue;      // cancelled meanwhile: this answer is from before
         if (status === 404) {
           running.delete(id);
           if (shown === id) showMessage("Lost track of this", "Wakeboard restarted and no longer follows this action. Look at the machine to see how it ended.", "failed");
@@ -321,6 +328,25 @@
     }
     if (ended) refresh();
     jobTimer = running.size ? setTimeout(followJobs, document.hidden ? 5000 : 1000) : 0;
+  }
+  async function cancelJob(id, btn) {
+    try {
+      const r = await call(`jobs/${encodeURIComponent(id)}/cancel`, {
+        method: "POST", headers: { Accept: "application/json", "X-CSRF-Token": csrf },
+      });
+      const data = await r.json();
+      if (r.status !== 200) {              // most likely it finished just now: following it shows how
+        if (shown !== id) toast(data.error, "failed");
+      } else {
+        const over = data.state !== "running" && running.delete(id);
+        if (shown === id && sheet.open) showJob(data);
+        else if (over) toast(data.view.title, data.view.state, data);
+      }
+    } catch (e) {
+      if (shown !== id) toast("Wakeboard did not answer, so this may still be running.", "failed");
+      btn.disabled = false;
+    }
+    refresh();
   }
   async function openJob(id) {
     showWaiting("One moment", "Loading");
@@ -339,7 +365,7 @@
     const t = el("div", "toast " + state);
     t.append(icon(state === "ok" ? "check" : "warn"), el("span", "", text));
     const gone = () => { t.classList.add("closing"); setTimeout(() => t.remove(), still.matches ? 0 : 170); };
-    if (job && state === "failed") t.append(button("Details", "quiet", () => { gone(); openJob(job.id); }));
+    if (job && state !== "ok") t.append(button("Details", "quiet", () => { gone(); openJob(job.id); }));
     $("toasts").append(t);
     setTimeout(gone, state === "ok" ? 5000 : 12000);
   }
@@ -438,6 +464,11 @@
       const fields = Object.fromEntries(new FormData(f));
       delete fields.csrf;
       run(f.getAttribute("action").slice(base.length), fields, f.dataset.title);
+    } else if (f.matches("[data-cancel]")) {
+      e.preventDefault();
+      const b = f.querySelector("button");
+      b.disabled = true;
+      cancelJob(f.dataset.cancel, b);
     } else if (f.matches("[data-ask-form]")) {
       e.preventDefault();
       const q = new URLSearchParams({ target: f.dataset.target, preset: f.elements.preset.value });
