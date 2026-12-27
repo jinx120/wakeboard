@@ -8,6 +8,6 @@
   </div>
   {% if card.systems %}{{ m.segments(card) }}{% endif %}
   {% if card.note %}<p class="note">{{ card.note }}</p>{% endif %}
-  {{ m.job_row(card) }}
+  {{ m.job_row(card, csrf) }}
 </article>
 </div>

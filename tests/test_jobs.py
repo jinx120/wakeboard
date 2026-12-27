@@ -4,7 +4,7 @@ import asyncio
 import pytest
 
 from wakeboard.actions import StageResult
-from wakeboard.jobs import JobManager
+from wakeboard.jobs import JobManager, cancel_note
 
 
 async def settle(jobs, job):
@@ -33,7 +33,7 @@ async def test_stages_are_live_and_the_result_is_kept():
     d = jobs.get(job.id)
     assert d == {"id": job.id, "kind": "wake", "target": "a", "title": "Wake a", "devices": ["a"],
                  "state": "running", "error": None, "results": None, "started_at": 5.0, "finished_at": None,
-                 "elapsed_s": 7.0,
+                 "elapsed_s": 7.0, "cancelled_by": None,
                  "stages": [{"device": "a", "stage": "find", "ok": True, "detail": "x", "at": 5.0}]}
     gate.set()
     d = await settle(jobs, job)
@@ -113,3 +113,82 @@ async def test_only_finished_jobs_are_forgotten():
     assert jobs.get(done[0].id) is None
     gate.set()
     await settle(jobs, old)
+
+
+async def test_cancel_is_its_own_state_and_leaves_other_jobs_alone():
+    jobs = JobManager()
+
+    async def run(progress):
+        progress("a", StageResult("magic_packet", True, "3 packets"))
+        await asyncio.Event().wait()
+    a, b = start(jobs, run), start(jobs, run, "b")
+    waiting = asyncio.create_task(jobs.wait(a.id))
+    await asyncio.sleep(0)
+    assert jobs.cancel(a.id, "ui") is not None
+    d = await settle(jobs, a)
+    assert (d["state"], d["error"], d["cancelled_by"]) == ("cancelled", "cancelled by ui", "ui")
+    assert d["results"]["a"]["cancelled"] and "may still start" in d["results"]["a"]["note"]
+    assert await waiting == d["results"]                  # whoever waited gets an answer, not an exception
+    assert jobs.cancel(a.id, "ui") is None and jobs.cancel("nope", "ui") is None
+    assert jobs.get(b.id)["state"] == "running"
+    await jobs.close()
+    assert jobs.get(b.id)["state"] == "failed" and "interrupted" in jobs.get(b.id)["error"]
+
+
+async def test_a_second_cancel_or_a_shutdown_does_not_stop_the_cleanup():
+    jobs, gate, cleaned = JobManager(), asyncio.Event(), []
+
+    async def run(progress):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await gate.wait()
+            cleaned.append(1)
+    job = start(jobs, run)
+    await asyncio.sleep(0)
+    jobs.cancel(job.id, "ui")
+    await asyncio.sleep(0)
+    assert jobs.cancel(job.id, "mcp") is not None
+    d = jobs.get(job.id)
+    assert (d["state"], d["cancelled_by"]) == ("running", "ui")
+    closing = asyncio.create_task(jobs.close())
+    await asyncio.sleep(0.01)
+    gate.set()
+    await closing
+    assert cleaned == [1] and jobs.get(job.id)["state"] == "cancelled"
+
+
+async def test_cancel_before_the_first_step():
+    jobs = JobManager()
+
+    async def run(progress):
+        raise AssertionError("must not run")
+    job = start(jobs, run)
+    jobs.cancel(job.id, "ui")
+    d = await settle(jobs, job)
+    assert d["state"] == "cancelled" and d["results"]["a"]["note"] == "no wake signal was sent"
+
+
+G, W = ("guests", "running: qm [101], pct -"), ("guest_wait", "all guests stopped")
+
+
+@pytest.mark.parametrize("kind,stages,says", [
+    ("shutdown", [], "nothing was sent"),
+    ("shutdown", [("precheck", "")], "may already have been sent"),
+    ("shutdown", [("precheck", ""), G], "some may be off"),
+    ("shutdown", [("precheck", ""), G, W], "were stopped"),
+    ("shutdown", [("precheck", ""), G, W, ("shutdown", "")], "will still turn off"),
+    ("reboot", [("precheck", ""), ("reboot", "")], "will still restart"),
+    ("reboot", [("precheck", ""), ("reboot", ""), ("down", "")], "will still restart"),
+    ("wake_test", [("precheck", ""), ("shutdown", ""), ("down", "")], "wake it to get it back"),
+    ("wake_test", [("precheck", ""), ("shutdown", ""), ("down", ""), ("magic_packet", "")], "may still start"),
+    ("switch_os", [("find", "")], "was not restarted"),
+    ("switch_os", [("find", ""), G], "some may be off"),
+    ("switch_os", [("find", ""), ("clear_entry", "one-time boot entry cleared")], "boot entry cleared"),
+    ("switch_os", [("find", ""), ("boot_entry", "")], "may already have been sent"),
+    ("switch_os", [("find", ""), ("boot_entry", ""), ("restart", "")], "may still start the other"),
+    ("wake_check", [], "nothing was changed"),
+    ("enable_wol", [], "partly changed"),
+])
+def test_cancel_note_says_what_was_already_sent(kind, stages, says):
+    assert says in cancel_note(kind, [{"stage": s, "ok": True, "detail": d} for s, d in stages])

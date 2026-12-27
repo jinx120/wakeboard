@@ -40,11 +40,19 @@
 </details>
 {% endmacro %}
 
-{% macro job_row(c) %}
+{% macro job_row(c, csrf) %}
 {% if c.job %}
+<div class="jobline">
 <button type="button" class="jobrow {{ c.job.state }}" data-job="{{ c.job.id }}" data-state="{{ c.job.state }}">
   {% if c.job.state == "running" %}<span class="spin" aria-hidden="true"></span>{% else %}{{ icon("warn") }}{% endif %}
   <span class="jobtext">{{ c.job.text }}</span><span class="more">{{ "Show" if c.job.state == "running" else "Details" }}</span>
 </button>
+{% if c.job.state == "running" %}
+<form method="post" action="/jobs/{{ c.job.id|q }}/cancel" data-cancel="{{ c.job.id }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit" class="btn"{% if c.job.cancelling %} disabled{% endif %}>Cancel<span class="sr"> the action on {{ c.title }}</span></button>
+</form>
+{% endif %}
+</div>
 {% endif %}
 {% endmacro %}

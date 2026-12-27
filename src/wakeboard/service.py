@@ -15,13 +15,13 @@ import re
 import socket
 import threading
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Awaitable, Callable, Iterable
 
 from wakeboard.actions import ActionResult, StageResult
 from wakeboard.devices import VALID_SHUTDOWN_MODES, Device, siblings as _siblings
 from wakeboard.actions import LOCKED
-from wakeboard.jobs import Job, JobManager, JobProgress
+from wakeboard.jobs import RUNNING, Job, JobManager, JobProgress
 from wakeboard.ssh import ConnectFailed, HostKeyChanged, SudoRequired
 from wakeboard.status import InfoCache, answering, collect_info as _collect_info
 from wakeboard.targets import NoDevices, UnknownTarget, is_bulk, resolve_targets
@@ -39,6 +39,7 @@ HANDOFF_NAME = r"^[a-z0-9][a-z0-9-]{0,39}$"
 MAX_HANDOFF = 60_000          # characters; sesctl's own limit is 256 KiB, whatever the alphabet
 HANDOFF_TIMEOUT = 90
 SELF_CACHE_TTL = 60.0
+CANCEL_WAIT = 2.0             # seconds a cancel request waits for the job to clean up
 INFO_TIMEOUT = 20             # one background fetch of a machine's numbers
 INFO_RETRY = 300              # after a failed fetch, wait this long before the next one
 INFO_CONCURRENCY = 4
@@ -65,6 +66,14 @@ class InvalidRequest(ValueError):
     pass
 
 
+class UnknownJob(InvalidRequest):
+    pass
+
+
+class JobFinished(InvalidRequest):
+    """Too late to cancel: the job is no longer running."""
+
+
 class AuditUnavailable(Exception):
     """The pre-action audit row could not be written; nothing destructive was run."""
 
@@ -72,12 +81,13 @@ class AuditUnavailable(Exception):
 @dataclass
 class Plan:
     """An action that passed every check (and has its attempt on record): `run(progress)`
-    does it. Awaited directly, or handed to the JobManager."""
+    does it, as a job. `done` gets each device's result as soon as there is one."""
     kind: str
     target: str
     title: str
     devices: list[str]
     run: Callable[[JobProgress | None], Awaitable[dict]]
+    done: dict = field(default_factory=dict)
 
 
 def _on(progress: JobProgress | None, name: str):
@@ -458,17 +468,19 @@ class Service:
             raise UnknownTarget(target)
         return d
 
-    async def _run_each(self, devices: list[Device], caller: str, action: str, fn) -> dict:
+    async def _run_each(self, devices: list[Device], caller: str, action: str, fn, done: dict) -> dict:
         async def one(d: Device) -> dict:
             try:
                 out = await fn(d)
-            except asyncio.CancelledError:
-                self._audit(caller, d.name, action, "interrupted: outcome unknown")
+            except asyncio.CancelledError as e:
+                # JobManager.cancel says who it was; a shutdown of Wakeboard says nothing
+                self._audit(caller, d.name, action, f"{(e.args and e.args[0]) or 'interrupted'}: outcome unknown")
                 raise
             except Exception as e:
                 _log_failure(action, d.name, e)
                 out = _fail_dict(_err(e))
             self._audit(caller, d.name, action, _summary(out))
+            done[d.name] = out
             return out
 
         results = await asyncio.gather(*(one(d) for d in devices), return_exceptions=True)
@@ -581,7 +593,9 @@ class Service:
     # -- actions
     #
     # Each action is a _plan_*: every check, refusal and attempt record, before anything
-    # runs. The public methods run the plan and wait; start() runs it as a job.
+    # runs. Every plan runs as a job: start() returns the job, the public methods wait for
+    # it. A caller that disconnects does not stop the action (a switch must not end halfway,
+    # with the one-time boot entry set and the restart not sent); cancel_job() does.
 
     async def start(self, action: str, target: str, caller: str, **options) -> Job:
         """Validate now (raising exactly what the waiting method would raise), then run in
@@ -593,14 +607,47 @@ class Service:
         return self._start(p, p.run)
 
     def _start(self, p: Plan, run) -> Job:
-        return self.jobs.start(p.kind, p.target, p.title, p.devices, run)
+        return self.jobs.start(p.kind, p.target, p.title, p.devices, run, p.done)
+
+    async def _wait(self, p: Plan, progress: JobProgress | None = None) -> dict:
+        async def run(job_progress: JobProgress) -> dict:
+            def both(name: str, s: StageResult) -> None:
+                job_progress(name, s)
+                if progress is not None:
+                    progress(name, s)
+            return await p.run(both)
+        return await self.jobs.wait(self._start(p, run).id)
+
+    async def list_jobs(self) -> list[dict]:
+        """Running and recent jobs, newest first."""
+        keys = ("id", "kind", "target", "devices", "state", "elapsed_s", "error", "cancelled_by", "stages")
+        return [{k: j[k] for k in keys} for j in self.jobs.list()]
+
+    async def cancel_job(self, job_id: str, caller: str) -> dict:
+        """Stop a running job, whoever started it, and return it. It is normally over by then;
+        if it is still cleaning up its state is "running" and `cancelled_by` is set."""
+        job = self.jobs.get(job_id)
+        if job is None:
+            self._audit(caller, job_id, "cancel", "refused: no such job")
+            raise UnknownJob("no such job; it may have finished long ago, or Wakeboard was restarted")
+        if job["state"] != RUNNING:
+            self._audit(caller, job["target"], "cancel", f"refused: {job['kind']} already finished")
+            raise JobFinished(f"this has already finished ({job['state']}), so there is nothing to cancel")
+        first = job["cancelled_by"] is None
+        task = self.jobs.cancel(job_id, caller)
+        if first:   # best effort: a broken audit log must not keep an action running
+            self._audit(caller, job["target"], "cancel", f"{job['kind']} targets={','.join(job['devices'])}")
+        if task is not None:
+            await asyncio.wait([task], timeout=CANCEL_WAIT)
+        return self.jobs.get(job_id) or job
 
     async def wake(self, target: str, caller: str, progress: JobProgress | None = None) -> dict:
-        return await (await self._plan_wake(target, caller)).run(progress)
+        return await self._wait(await self._plan_wake(target, caller), progress)
 
     async def _plan_wake(self, target: str, caller: str) -> Plan:
         devices = await self._targets(target, caller, "wake", destructive=False, confirm=False)
         everyone = self.repo.list()
+        done: dict = {}
 
         async def run(progress: JobProgress | None = None) -> dict:
             async def fn(d: Device) -> dict:
@@ -611,12 +658,12 @@ class Service:
                 if res.ok:
                     self._note_up(d, True)
                 return _result_dict(res)
-            return await self._run_each(devices, caller, "wake", fn)
-        return Plan("wake", target, f"Wake {target}", [d.name for d in devices], run)
+            return await self._run_each(devices, caller, "wake", fn, done)
+        return Plan("wake", target, f"Wake {target}", [d.name for d in devices], run, done)
 
     async def shutdown(self, target: str, caller: str, mode: str | None = None,
                        confirm: bool = False, progress: JobProgress | None = None) -> dict:
-        return await (await self._plan_shutdown(target, caller, mode, confirm)).run(progress)
+        return await self._wait(await self._plan_shutdown(target, caller, mode, confirm), progress)
 
     async def _plan_shutdown(self, target: str, caller: str, mode: str | None = None,
                              confirm: bool = False) -> Plan:
@@ -627,6 +674,7 @@ class Service:
         devices = await self._targets(target, caller, "shutdown", destructive=True, confirm=confirm)
         label = f"shutdown {mode}" if mode else "shutdown"
         self._audit_attempt(caller, target, label, confirm, devices)
+        done: dict = {}
 
         async def run(progress: JobProgress | None = None) -> dict:
             async def fn(d: Device) -> dict:
@@ -634,17 +682,18 @@ class Service:
                 if res.ok:
                     self._note_up(d, False)
                 return _result_dict(res)
-            return await self._run_each(devices, caller, label, fn)
-        return Plan("shutdown", target, f"Shut down {target}", [d.name for d in devices], run)
+            return await self._run_each(devices, caller, label, fn, done)
+        return Plan("shutdown", target, f"Shut down {target}", [d.name for d in devices], run, done)
 
     async def reboot(self, target: str, caller: str, confirm: bool = False,
                      progress: JobProgress | None = None) -> dict:
-        return await (await self._plan_reboot(target, caller, confirm)).run(progress)
+        return await self._wait(await self._plan_reboot(target, caller, confirm), progress)
 
     async def _plan_reboot(self, target: str, caller: str, confirm: bool = False) -> Plan:
         confirm = confirm is True  # JSON-ish "false", "0", 1 are NOT confirmation
         devices = await self._targets(target, caller, "reboot", destructive=True, confirm=confirm)
         self._audit_attempt(caller, target, "reboot", confirm, devices)
+        done: dict = {}
 
         async def run(progress: JobProgress | None = None) -> dict:
             async def fn(d: Device) -> dict:
@@ -652,24 +701,13 @@ class Service:
                 if res.ok:
                     self._note_up(d, True)
                 return _result_dict(res)
-            return await self._run_each(devices, caller, "reboot", fn)
-        return Plan("reboot", target, f"Reboot {target}", [d.name for d in devices], run)
+            return await self._run_each(devices, caller, "reboot", fn, done)
+        return Plan("reboot", target, f"Reboot {target}", [d.name for d in devices], run, done)
 
     async def switch_os(self, target: str, caller: str, confirm: bool = False,
                         progress: JobProgress | None = None) -> dict:
-        """Restart a dual-boot machine into the system that device `target` describes.
-
-        Runs as a job even when the caller waits: a client that disconnects must not stop a
-        switch halfway, with the one-time boot entry set and the restart not sent."""
-        p = await self._plan_switch_os(target, caller, confirm)
-
-        async def run(job_progress: JobProgress) -> dict:
-            def both(name: str, s: StageResult) -> None:
-                job_progress(name, s)
-                if progress is not None:
-                    progress(name, s)
-            return await p.run(both)
-        return await self.jobs.wait(self._start(p, run).id)
+        """Restart a dual-boot machine into the system that device `target` describes."""
+        return await self._wait(await self._plan_switch_os(target, caller, confirm), progress)
 
     async def _plan_switch_os(self, target: str, caller: str, confirm: bool = False) -> Plan:
         confirm = confirm is True  # JSON-ish "false", "0", 1 are NOT confirmation
@@ -697,6 +735,7 @@ class Service:
             raise ConfirmationRequired(f"{msg} Re-send with confirm=true to proceed.")
         self._audit_attempt(caller, d.name, "switch_os", confirm, [d],
                             f"machine={d.machine} other systems={','.join(s.name for s in others)}")
+        done: dict = {}
 
         async def run(progress: JobProgress | None = None) -> dict:
             async def fn(d: Device) -> dict:
@@ -706,11 +745,11 @@ class Service:
                 for x in (d, *others):
                     self._note_up(x, x in up)
                 return _result_dict(res)
-            return await self._run_each([d], caller, "switch_os", fn)
-        return Plan("switch_os", d.name, f"Switch {d.machine} to {d.label}", [d.name], run)
+            return await self._run_each([d], caller, "switch_os", fn, done)
+        return Plan("switch_os", d.name, f"Switch {d.machine} to {d.label}", [d.name], run, done)
 
     async def wake_check(self, target: str, caller: str) -> dict:
-        return await (await self._plan_wake_check(target, caller)).run(None)
+        return await self._wait(await self._plan_wake_check(target, caller))
 
     async def _plan_wake_check(self, target: str, caller: str) -> Plan:
         devices = await self._targets(target, caller, "wake_check", destructive=False, confirm=False)
@@ -735,14 +774,15 @@ class Service:
             return {"ok": True, "status": "checked", "report": asdict(rep), "ready": ready,
                     "mac_adopted": adopted, "stages": [asdict(StageResult("wol_check", True, detail))],
                     "error": None}
+        done: dict = {}
 
         async def run(progress: JobProgress | None = None) -> dict:
-            return await self._run_each(devices, caller, "wake_check", fn)
-        return Plan("wake_check", target, f"Check Wake-on-LAN on {target}", [d.name for d in devices], run)
+            return await self._run_each(devices, caller, "wake_check", fn, done)
+        return Plan("wake_check", target, f"Check Wake-on-LAN on {target}", [d.name for d in devices], run, done)
 
     async def enable_wol(self, target: str, caller: str, preset: str = "auto") -> dict:
         """Persistently enable Wake-on-LAN on one device over SSH (mutates the remote system)."""
-        return await (await self._plan_enable_wol(target, caller, preset)).run(None)
+        return await self._wait(await self._plan_enable_wol(target, caller, preset))
 
     async def _plan_enable_wol(self, target: str, caller: str, preset: str = "auto") -> Plan:
         d = self._single(target, caller, "enable_wol")
@@ -770,7 +810,7 @@ class Service:
 
     async def wake_test(self, target: str, caller: str, progress: JobProgress | None = None) -> dict:
         """Shut down + wake one device and stamp the result (wolcheck audits outcomes)."""
-        return await (await self._plan_wake_test(target, caller)).run(progress)
+        return await self._wait(await self._plan_wake_test(target, caller), progress)
 
     async def _plan_wake_test(self, target: str, caller: str) -> Plan:
         d = self._single(target, caller, "wake_test")

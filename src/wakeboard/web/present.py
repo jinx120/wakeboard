@@ -283,7 +283,9 @@ def _part(job: dict, name: str, devices: list[dict], bulk: bool) -> dict:
     now = next((s["doing"] for s in steps if s["state"] == "now"), "")
     part = {"names": [name], "title": words["name"], "state": "running", "now": now or "Finishing",
             "steps": steps, "head": None}
-    if bad and kind == "wake" and (bad["stage"] == "sibling" or bad["detail"].startswith("machine started ")):
+    if res and res.get("cancelled"):
+        part.update(state="cancelled", now=sentence(res["note"]))
+    elif bad and kind == "wake" and (bad["stage"] == "sibling" or bad["detail"].startswith("machine started ")):
         # The computer is on, only not in the system that was asked for.
         other = bad["detail"].split(";")[0].removeprefix("machine started ").removeprefix("machine is running ")
         other = other.removesuffix(" instead")
@@ -320,7 +322,7 @@ def _part(job: dict, name: str, devices: list[dict], bulk: bool) -> dict:
 def _merge_woken(parts: list[dict]) -> list[dict]:
     """Waking a group asks every system of a dual-boot machine, but only one can start."""
     out: dict[str, dict] = {}
-    rank = {"ok": 0, "running": 1, "failed": 2}
+    rank = {"ok": 0, "running": 1, "cancelled": 2, "failed": 3}
     for p in parts:
         seen = out.get(p["title"])
         if seen is None:
@@ -339,8 +341,10 @@ def job_view(job: dict, devices: list[dict], history: list[dict] = ()) -> dict:
         parts = _merge_woken(parts)
     running = job["state"] == "running"
     bad = [p for p in parts if p["state"] == "failed"]
-    state = "running" if running else "failed" if bad or (not parts and job["error"]) else "ok"
-    which = ("running", "ok", "failed").index(state)
+    cancelled = job["state"] == "cancelled"
+    cancelling = running and bool(job.get("cancelled_by"))
+    state = "running" if running else "cancelled" if cancelled else "failed" if bad or (not parts and job["error"]) else "ok"
+    which = {"running": 0, "cancelled": 0, "ok": 1, "failed": 2}[state]
     if len(parts) == 1:
         p = parts[0]
         title = (p["head"] if not running and p["head"] else
@@ -350,18 +354,24 @@ def job_view(job: dict, devices: list[dict], history: list[dict] = ()) -> dict:
         title = _BULK_TITLES.get(kind, (job["title"],) * 3)[which].format(n=len(parts), bad=len(bad))
         done = sum(p["state"] != "running" for p in parts)
         now = f"{done} of {len(parts)} finished" if running else ""
+        if cancelled:
+            now = f"{sum(p['state'] != 'cancelled' for p in parts)} of {len(parts)} finished before that."
+    if cancelled:
+        title += ": cancelled"
+    if cancelling:
+        now = "Cancelling"
     times = sorted(j["elapsed_s"] for j in history
                    if j["kind"] == kind and j["target"] == job["target"] and j["state"] == "ok" and j["elapsed_s"] > 5)
     typical = round(times[len(times) // 2]) if times else SWITCH_SECONDS if kind == "switch_os" else None
     retry = None
-    if state == "failed" and kind in _RETRY:
+    if state in ("failed", "cancelled") and kind in _RETRY:
         single = len(job["devices"]) == 1 and job["devices"][0] == job["target"]
         path = _RETRY[kind]
         retry = {"action": path, "target": job["target"],
                  "ask": kind not in ("wake", "wake_check"),   # the others ask for confirmation again
                  "post": f"devices/{q(job['target'])}/{path}" if single else f"bulk/{path}",
                  "fields": {} if single else {"target": job["target"]}}
-    return {"state": state, "title": title, "now": now, "typical_s": typical, "retry": retry,
+    return {"state": state, "cancelling": cancelling, "title": title, "now": now, "typical_s": typical, "retry": retry,
             "parts": [{k: p[k] for k in ("names", "title", "state", "now", "steps")} for p in parts]}
 
 
@@ -430,16 +440,19 @@ def card(d: dict, devices: list[dict], jobs: list[dict], now: float) -> dict:
 
 
 def _attach_job(c: dict, names: set[str], devices: list[dict], jobs: list[dict], now: float) -> None:
-    job = next((j for j in jobs if names & set(j["devices"]) and j["kind"] in SHORT), None)   # the newest
-    if job is None:
+    mine = [j for j in jobs if names & set(j["devices"]) and j["kind"] in SHORT]
+    if not mine:
         return
+    # The newest, but a running one first: a later attempt that was refused must not hide it.
+    job = min(mine, key=lambda j: j["state"] != "running")
     view = job_view(job, devices)
     part = next((p for p in view["parts"] if names & set(p["names"])), None)
     if part is None:
         return
     if job["state"] == "running" and part["state"] == "running":
         d = next((x for x in devices if x["name"] in part["names"]), None)
-        c["job"] = {"id": job["id"], "state": "running", "text": part["now"]}
+        c["job"] = {"id": job["id"], "state": "running", "cancelling": view["cancelling"],
+                    "text": "Cancelling" if view["cancelling"] else part["now"]}
         c["state"] = "busy"
         c["status"] = SHORT[job["kind"]].format(label=label(d) if d else "")
         if job["kind"] == "switch_os":

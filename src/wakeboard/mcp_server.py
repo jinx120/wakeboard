@@ -63,7 +63,7 @@ _SWITCH_SAFETY = (
 INSTRUCTIONS = (
     "Wakeboard controls power for homelab machines: list them, check status, wake (Wake-on-LAN), "
     "shut down and reboot them, switch the running OS of dual-boot machines, check Wake-on-LAN readiness, and run commands on devices that "
-    "allow it. It can also hand work to Claude Code on a device (handoff, handoff_status, handoff_reply). " + _SAFETY + " switch_os always needs confirm=true, under the same rules."
+    "allow it. list_jobs and cancel_job show and stop running actions. It can also hand work to Claude Code on a device (handoff, handoff_status, handoff_reply). " + _SAFETY + " switch_os always needs confirm=true, under the same rules."
 )
 
 _UNAUTHORIZED_BODY = {"detail": "unauthorized"}
@@ -182,6 +182,22 @@ def build_server(service: Service) -> MCPServer:
         "three minutes. Groups and 'all' are not accepted. " + _SWITCH_SAFETY))
     async def switch_os(target: DeviceName, confirm: SwitchConfirm = False) -> str:
         return await _call(service.switch_os(target, caller=CALLER, confirm=confirm))
+
+    @mcp.tool(structured_output=False, description=(
+        "List running and recent actions, newest first, with their id, state (running, ok, failed, "
+        "cancelled) and the stages so far. A device whose action is still running refuses others "
+        "with 'action in progress'."))
+    async def list_jobs() -> str:
+        return await _call(service.list_jobs())
+
+    @mcp.tool(structured_output=False, description=(
+        "Cancel a running action by its id from list_jobs, whoever started it; a bulk action is "
+        "cancelled as a whole. Only do this when the human asks for it. It stops the waiting and the "
+        "later steps, and frees the device for another action. It cannot take back a wake signal, "
+        "shutdown or restart that was already sent, and cancelling a graceful Proxmox shutdown can "
+        "leave guests stopped with the host still on: tell the human what the result says."))
+    async def cancel_job(job_id: Annotated[str, Field(min_length=1, max_length=64)]) -> str:
+        return await _call(service.cancel_job(job_id, caller=CALLER))
 
     @mcp.tool(structured_output=False, description=(
         "Check over SSH whether Wake-on-LAN is enabled and persistent on a device, group, or "

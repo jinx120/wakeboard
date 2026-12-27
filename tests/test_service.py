@@ -3,16 +3,19 @@ import asyncio
 
 import pytest
 
-from wakeboard.actions import ActionResult, StageResult
+from wakeboard.actions import ActionResult, Actions, StageResult
 from wakeboard.audit import AuditLog
+from wakeboard.config import Settings
 from wakeboard.devices import Device, DeviceRepo
 from wakeboard.service import (MAX_OUTPUT, ConfirmationRequired,
-                               InvalidRequest, RunCommandDisabled, SelfTargetRefused, Service,
-                               detect_self, host_key_ack_clearer)
+                               InvalidRequest, JobFinished, RunCommandDisabled, SelfTargetRefused, Service,
+                               UnknownJob, detect_self, host_key_ack_clearer)
 from wakeboard.ssh import ConnectFailed, HostKeyChanged, RunResult, SudoRequired
 from wakeboard.status import Info, InfoCache
 from wakeboard.targets import NoDevices, UnknownTarget
 from wakeboard.wolcheck import WolReport
+
+from test_bootswitch import EFI
 
 
 class FakeActions:
@@ -939,3 +942,112 @@ async def test_switch_os_goes_on_when_the_caller_disconnects(dual, actions):
     gate.set()
     await asyncio.sleep(0.01)
     assert dual.jobs.list()[0]["state"] == "ok" and dual.state["win"] is True
+
+
+# ---- cancelling, with the real Actions ---------------------------------------------------
+
+async def until(check):
+    for _ in range(400):
+        if check():
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError("did not happen")
+
+
+def real(repo, audit, runner, tmp_path, up, sent):
+    """Service on real Actions: `up` holds the names that answer, `sent` collects magic packets."""
+    class Prober:
+        async def is_up(self, d):
+            return d.name in up
+        ssh_up = is_up
+    acts = Actions(runner, Prober(), Settings(data_dir=tmp_path), wol=lambda mac, **kw: sent.append(mac))
+    return make_service(repo, audit, acts, runner, prober=Prober())
+
+
+async def test_cancel_a_wake_mid_poll_frees_the_device_at_once(repo, audit, runner, tmp_path):
+    up, sent = set(), []
+    svc = real(repo, audit, runner, tmp_path, up, sent)
+    job = await svc.start("wake", "pve1", "ui")
+    await until(lambda: sent)
+    pve1 = repo.get("pve1")
+    assert svc.actions._lock(pve1).locked()
+    assert (await svc.wake("pve1", caller="api"))["pve1"]["stages"][0]["detail"] == "action in progress"
+    t0 = asyncio.get_running_loop().time()
+    d = await svc.cancel_job(job.id, "mcp")
+    assert asyncio.get_running_loop().time() - t0 < 1
+    assert d["state"] == "cancelled" and not svc.actions._lock(pve1).locked()
+    rows = {(r["caller"], r["target"], r["action"], r["result"]) for r in audit.list()}
+    assert ("mcp", "pve1", "cancel", "wake targets=pve1") in rows
+    assert ("ui", "pve1", "wake", "cancelled by mcp: outcome unknown") in rows
+    up.add("pve1")
+    assert (await svc.wake("pve1", caller="ui"))["pve1"]["ok"] and len(sent) == 2
+
+
+async def test_cancel_a_bulk_wake_keeps_what_finished(repo, audit, runner, tmp_path):
+    svc = real(repo, audit, runner, tmp_path, {"pve1"}, [])
+    job = await svc.start("wake", "lab", "ui")
+    await until(lambda: any(r["target"] == "pve1" and r["result"].startswith("ok") for r in audit.list()))
+    d = await svc.cancel_job(job.id, "ui")
+    assert d["state"] == "cancelled" and d["results"]["pve1"]["ok"] is True
+    assert d["results"]["pve2"]["cancelled"] and not svc.actions._lock(repo.get("pve2")).locked()
+
+
+async def test_cancel_a_switch_before_and_after_the_restart(repo, audit, tmp_path):
+    for name, host, typ, label, entry in (("lin", "192.0.2.1", "linux", "Example Linux", "example os"),
+                                          ("win", "192.0.2.2", "windows", "Windows", "Example Windows")):
+        repo.add(Device(name=name, host=host, type=typ, machine="desk", os_label=label, boot_entry=entry))
+
+    async def switch(hang_on):
+        class Machine:
+            next, listed, cmds = None, 0, []
+
+            async def run(self, d, cmd, timeout=30, stdin=None):
+                cmd = cmd.removeprefix("sudo -n ")
+                self.cmds = [*self.cmds, cmd]
+                if cmd == "efibootmgr":
+                    self.listed += 1
+                    if hang_on == "verify" and self.listed == 2:
+                        await asyncio.Event().wait()
+                    return RunResult(("BootNext: 0001\n" if self.next else "") + EFI, "", 0)
+                if cmd.startswith("efibootmgr -"):
+                    self.next = cmd.endswith("0001")
+                return RunResult("", "", 0)
+        m = Machine()
+        svc = real(repo, audit, m, tmp_path, {"lin"}, [])
+        job = await svc.start("switch_os", "win", "ui", confirm=True)
+        await until(lambda: m.listed == 2 and (hang_on == "verify" or "reboot" in m.cmds))
+        await asyncio.sleep(0.01)
+        d = await svc.cancel_job(job.id, "ui")
+        assert d["state"] == "cancelled"
+        assert not any(svc.actions._lock(repo.get(n)).locked() for n in ("lin", "win"))
+        return m, d["results"]["win"]
+
+    m, res = await switch("verify")
+    assert "reboot" not in m.cmds and not m.next           # the entry was taken back
+    assert res["stages"][-1]["stage"] == "clear_entry" and "not restarted" in res["note"]
+    m, res = await switch("arrival")
+    assert m.next and "efibootmgr -N" not in m.cmds        # it restarts into Windows: leave the entry
+    assert "already sent" in res["note"]
+
+
+async def test_cancel_a_finished_or_unknown_job(svc, audit):
+    job = await svc.start("wake", "pve1", "ui")
+    await svc.jobs.wait(job.id)
+    with pytest.raises(JobFinished, match="already finished"):
+        await svc.cancel_job(job.id, "ui")
+    with pytest.raises(UnknownJob):
+        await svc.cancel_job("nope", "ui")
+    assert [r["result"] for r in audit.list()[:2]] == ["refused: no such job", "refused: wake already finished"]
+    assert svc.jobs.get(job.id)["state"] == "ok"
+
+
+async def test_a_broken_audit_log_does_not_keep_an_action_running(svc, actions, audit, monkeypatch):
+    async def hang(*a, **k):
+        await asyncio.Event().wait()
+    actions.wake = hang
+    job = await svc.start("wake", "pve1", "ui")
+
+    def boom(*a):
+        raise RuntimeError("disk full")
+    monkeypatch.setattr(audit, "record", boom)
+    assert (await svc.cancel_job(job.id, "ui"))["state"] == "cancelled"

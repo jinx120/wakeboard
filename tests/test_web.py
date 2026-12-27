@@ -8,6 +8,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from wakeboard.actions import StageResult
 from wakeboard.audit import AuditLog
 from wakeboard.auth import AuthStore
 from wakeboard.config import Settings
@@ -978,3 +979,32 @@ def test_cards_fetch_their_own_numbers_and_keep_them(live):
     svc.info_cache.ttl = 0                    # every number is now stale
     html = c.get("/partials/cards").text
     assert html.count("<dt>Uptime</dt>") == 2 and "1d 1h" in html
+
+
+def test_cancel_a_job_from_the_popup_and_the_card(live):
+    async def slow(device, progress=None, siblings=()):
+        progress(StageResult("magic_packet", True, "3 packets"))
+        await asyncio.Event().wait()
+    live["actions"].wake = slow
+    job = post(live, "/devices/pve1/wake", headers=JSON).json()
+    path = f"/jobs/{job['id']}/cancel"
+    assert f'action="{path}"' in live["client"].get("/partials/cards").text
+    for headers in (JSON, {**JSON, "X-CSRF-Token": "wrong"}):
+        assert live["client"].post(path, headers=headers).status_code == 403
+    assert live["client"].get(f"/jobs/{job['id']}").json()["state"] == "running"
+    r = post(live, path, headers=JSON)
+    v = r.json()["view"]
+    assert r.status_code == 200 and r.json()["state"] == v["state"] == "cancelled"
+    assert v["title"] == "Waking pve1: cancelled" and "may still start" in v["now"] and v["retry"]
+    assert path not in live["client"].get("/partials/cards").text
+    r = post(live, path, headers=JSON)
+    assert r.status_code == 409 and "already finished" in r.json()["error"]
+    assert post(live, "/jobs/nope/cancel", headers=JSON).status_code == 404
+    # without JavaScript the card's button is a plain form
+    job = post(live, "/devices/pve1/wake", headers=JSON).json()
+    r = post(live, f"/jobs/{job['id']}/cancel", follow_redirects=False)
+    assert r.status_code == 303 and finished(live, job["id"])["state"] == "cancelled"
+
+
+def test_cancel_needs_a_session(env):
+    assert env["client"].post("/jobs/x/cancel", headers=JSON).status_code == 401

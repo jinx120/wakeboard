@@ -25,8 +25,8 @@ from wakeboard.auth import MIN_PASSWORD, SESSION_MAX_AGE, LockedOut
 from wakeboard.devices import (NAME_RE, RESERVED_NAMES, TYPE_ORDER, VALID_SHUTDOWN_MODES, VALID_TYPES, Device,
                                DuplicateDevice, UnknownDevice, valid_name)
 from wakeboard.oauth import OAuthProvider
-from wakeboard.service import (AuditUnavailable, ConfirmationRequired, InvalidRequest,
-                               RunCommandDisabled)
+from wakeboard.service import (AuditUnavailable, ConfirmationRequired, InvalidRequest, JobFinished,
+                               RunCommandDisabled, UnknownJob)
 from wakeboard.ssh import ConnectFailed, EnrollmentFailed, HostKeyChanged
 from wakeboard.targets import NoDevices, UnknownTarget, is_bulk, resolve_targets
 from wakeboard.web import present
@@ -490,6 +490,20 @@ def build_web_router(service, auth, *, keystore, runner, settings, oauth) -> API
         if job is None:
             return JSONResponse({"error": "No such job."}, 404)
         return JSONResponse(await job_json(job, service.jobs.list()), headers={"cache-control": "no-store"})
+
+    @r.post("/jobs/{job_id}/cancel")
+    async def job_cancel(request: Request, job_id: str):
+        try:
+            job = await service.cancel_job(job_id, CALLER)
+        except Exception as e:
+            status, message = ((404, str(e)) if isinstance(e, UnknownJob) else
+                               (409, str(e)) if isinstance(e, JobFinished) else _failure(e, "Cancel"))
+            if _wants_json(request):
+                return JSONResponse({"error": present.sentence(message)}, status)
+            return result(request, "Cancel", message=present.sentence(message), ok=False, status=status)
+        if _wants_json(request):
+            return JSONResponse(await job_json(job, service.jobs.list()), headers={"cache-control": "no-store"})
+        return RedirectResponse("/", status_code=303)
 
     # -- confirm + bulk
 
