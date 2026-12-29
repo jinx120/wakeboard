@@ -115,8 +115,8 @@ _BASE_CMD = (
 )
 _PVE_CMD = (
     'echo "pve=$(pveversion 2>/dev/null | sed -n \'s#^pve-manager/\\([^/]*\\)/.*#\\1#p\')"; '
-    'echo "vms=$(qm list 2>/dev/null | awk \'NR>1 && $3==\\"running\\"\' | wc -l)"; '
-    'echo "cts=$(pct list 2>/dev/null | awk \'NR>1 && $2==\\"running\\"\' | wc -l)"; '
+    'echo "vms=$(qm list 2>/dev/null | awk \'NR>1 && $3=="running"\' | wc -l)"; '
+    'echo "cts=$(pct list 2>/dev/null | awk \'NR>1 && $2=="running"\' | wc -l)"; '
 )
 _TAIL_CMD = 'echo "kernel=$(uname -r)"'
 

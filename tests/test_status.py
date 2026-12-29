@@ -1,4 +1,6 @@
 import asyncio
+import os
+import subprocess
 
 import pytest
 
@@ -257,3 +259,37 @@ async def test_poller_never_blanks_state_or_overwrites_newer_values(conn):
     with pytest.raises(asyncio.CancelledError):
         await Poller(sleep=stop).run(repo, P(), state, 1)
     assert state == {"a": True, "b": False}
+
+
+QM_LIST = """\
+      VMID NAME                 STATUS     MEM(MiB)   BOOTDISK(GiB) PID
+       100 web                  running    12288            100.00 1271
+       101 db                   stopped    6144              80.00 0
+       102 mail                 running    2048              20.00 1300
+"""
+PCT_LIST = """\
+VMID       Status     Lock         Name
+200        running                 dns
+201        stopped                 running
+202        running    backup       proxy
+203        running                 notes
+"""
+
+
+@pytest.mark.parametrize("qm, pct, vms, cts", [
+    (QM_LIST, PCT_LIST, 2, 3),
+    ("", "", 0, 0),  # both print nothing on a host with no guests
+])
+def test_proxmox_command_counts_running_guests(tmp_path, qm, pct, vms, cts):
+    """Runs the real shell and awk text, with stand-ins for the Proxmox tools."""
+    for tool, out in {"qm": qm, "pct": pct,
+                      "pveversion": "pve-manager/9.1.1/abc (running kernel: 6.17)\n"}.items():
+        (tmp_path / f"{tool}.txt").write_text(out)
+        f = tmp_path / tool
+        f.write_text(f'#!/bin/sh\ncat "{tmp_path}/{tool}.txt"\n')
+        f.chmod(0o755)
+    r = subprocess.run(["sh", "-c", info_command(True)], capture_output=True, text=True,
+                       env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"})
+    assert r.stderr == ""
+    i = parse_info(r.stdout, True)
+    assert (i.pve_version, i.vms_running, i.cts_running) == ("9.1.1", vms, cts)
